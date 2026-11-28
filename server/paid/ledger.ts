@@ -79,40 +79,52 @@ export class PaidLedger {
     }
   }
 
-  /** Optional Neon hydrate (private deploy). No-op if DATABASE_URL missing or module unavailable. */
+  /** Neon write-through state (exposed on /health, never secret). */
+  durability: { store: "neon" | "file" | "memory"; hydrated: boolean; entries: number; payouts: number; lastError?: string } = { store: "memory", hydrated: false, entries: 0, payouts: 0 };
+  private writes: Promise<void> = Promise.resolve();
+
+  /** Load the durable ledger from Neon (DATABASE_URL). Merges with anything already loaded from LEDGER_FILE, then writes the merge back. */
   async hydrateFromNeon() {
-    try {
-      const mod = await import("./neonStore");
-      if (!mod.neonPaidReady().ready) return;
-      const state = await mod.loadPaidState();
-      for (const e of state.entries) this.entries.set(e.id, e);
-      for (const p of state.payouts) this.payouts.set(p.id, p);
-      for (const s of state.signatures) this.usedSignatures.add(s);
-    } catch {
-      /* neon optional on hosts that only use LEDGER_FILE */
-    }
+    if (this.file) this.durability.store = "file";
+    let mod: typeof import("./neonStore");
+    try { mod = await import("./neonStore"); } catch (e) { this.durability.lastError = "neon module unavailable"; return; }
+    if (!mod.neonPaidReady().ready) return;
+    const state = await mod.loadPaidState();
+    for (const e of state.entries) if (!this.entries.has(e.id)) this.entries.set(e.id, e);
+    for (const p of state.payouts) if (!this.payouts.has(p.id)) this.payouts.set(p.id, p);
+    for (const s of state.signatures) this.usedSignatures.add(s);
+    for (const e of this.entries.values()) if (e.signature) this.usedSignatures.add(e.signature);
+    this.durability = { store: "neon", hydrated: true, entries: this.entries.size, payouts: this.payouts.size };
+    this.save();
+    await this.flush();
+  }
+
+  /** Wait for all queued Neon writes. */
+  flush() { return this.writes; }
+
+  /** Full export (admin only): every entry, payout and used signature. */
+  snapshot() {
+    return { entries: [...this.entries.values()], payouts: [...this.payouts.values()], signatures: [...this.usedSignatures] };
   }
 
   private save() {
     if (this.file) {
-      writeFileSync(this.file, JSON.stringify({ entries: [...this.entries.values()], payouts: [...this.payouts.values()] }));
+      try { writeFileSync(this.file, JSON.stringify({ entries: [...this.entries.values()], payouts: [...this.payouts.values()] })); } catch { /* disk optional */ }
     }
-    // Best-effort Neon durability (private image with neonStore + DATABASE_URL).
-    void this.persistNeon();
+    // Write-through to Neon, serialized so a later state never lands before an earlier one.
+    this.writes = this.writes.then(() => this.persistNeon()).catch((e) => { this.durability.lastError = (e as Error).message; console.warn("ledger neon write failed", (e as Error).message); });
   }
 
   private async persistNeon() {
-    try {
-      const mod = await import("./neonStore");
-      if (!mod.neonPaidReady().ready) return;
-      for (const e of this.entries.values()) await mod.upsertEntry(e);
-      for (const p of this.payouts.values()) await mod.upsertPayout(p);
-      for (const e of this.entries.values()) {
-        if (e.signature) await mod.recordSignature(e.signature, e.id);
-      }
-    } catch {
-      /* ignore — file/memory still authoritative on public snapshot */
-    }
+    const mod = await import("./neonStore").catch(() => null);
+    if (!mod || !mod.neonPaidReady().ready) return;
+    await mod.ensurePaidSchema();
+    for (const e of this.entries.values()) await mod.upsertEntry(e);
+    for (const p of this.payouts.values()) await mod.upsertPayout(p);
+    for (const e of this.entries.values()) if (e.signature) await mod.recordSignature(e.signature, e.id);
+    this.durability.entries = this.entries.size;
+    this.durability.payouts = this.payouts.size;
+    delete this.durability.lastError;
   }
 
   /** Human units → base units. SOL uses fixed nominal buy-ins (never FX). */
@@ -240,6 +252,20 @@ export class PaidLedger {
     if (p.kind === "refund") p.entryIds.forEach((i) => { const e = this.entries.get(i); if (e) e.status = "refunded"; });
     this.save();
     return p;
+  }
+
+  /** Mark several due payouts paid with ONE on-chain signature (already verified by the caller). */
+  markBatchPaid(payoutIds: string[], signature: string) {
+    if (!/^[1-9A-HJ-NP-Za-km-z]{64,90}$/.test(signature)) throw new Error("Invalid signature");
+    const ps = payoutIds.map((i) => { const p = this.payouts.get(i); if (!p) throw new Error(`Unknown payout ${i}`); return p; });
+    for (const p of ps) {
+      if (p.status === "paid") continue;
+      p.status = "paid";
+      p.signature = signature;
+      if (p.kind === "refund") p.entryIds.forEach((i) => { const e = this.entries.get(i); if (e) e.status = "refunded"; });
+    }
+    this.save();
+    return ps;
   }
 
   queue() {

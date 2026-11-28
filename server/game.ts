@@ -26,6 +26,8 @@ export interface Hooks {
   emitMatch(playerIds: string[], snap: MatchSnapshot): void;
   emitQueue(playerId: string, info: { key: string; count: number; need: number } | null): void;
   now(): number;
+  /** Called once when a match finishes (server-authoritative results). */
+  onFinished?(m: Match, info: { tier: string; paid: boolean }): void;
 }
 
 interface Queue {
@@ -42,6 +44,7 @@ export class Lobby {
   matches = new Map<string, Match>();
   playerMatch = new Map<string, string>();
   paidMatches = new Map<string, boolean>();
+  matchTier = new Map<string, string>();
   private n = 0;
   private wallets = new Map<string, string>();
   /** Last activity for queue seats (reconnect grace). */
@@ -166,6 +169,7 @@ export class Lobby {
     const seats = q.seats.splice(0, m.maxPlayers);
     if (paid) this.ledger!.markSeated(seats.map((s) => s.entryId!).filter(Boolean), id);
     this.paidMatches.set(id, paid);
+    this.matchTier.set(id, q.req.tier);
     // random seating
     seats.sort(() => Math.random() - 0.5).forEach((s) => m.addPlayer(s));
     m.start(this.hooks.now());
@@ -251,6 +255,8 @@ export class Lobby {
         if (this.paidMatches.get(m.id) && this.ledger) {
           this.ledger.settle(m.id, m.rankGroups(), (pid) => this.wallets.get(pid));
         }
+        try { this.hooks.onFinished?.(m, { tier: this.matchTier.get(m.id) ?? "free", paid: !!this.paidMatches.get(m.id) }); } catch { /* never break the tick */ }
+        this.matchTier.delete(m.id);
         this.paidMatches.delete(m.id);
         m.players.forEach((p) => this.playerMatch.get(p.id) === m.id && this.playerMatch.delete(p.id));
         this.matches.delete(m.id);

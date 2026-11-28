@@ -82,3 +82,37 @@ export function checkParsedTransaction(tx: Json | null, exp: PaymentExpectation)
   if (delta < exp.amount) return { ok: false, reason: `amount too low (${delta} < ${exp.amount})` };
   return { ok: true, payer, amount: delta };
 }
+
+export interface BatchTransfer { to: string; lamports: bigint }
+
+/** Fetch a finalized transaction (jsonParsed) — used to verify owner-signed batch payouts. */
+export async function fetchParsedTransaction(rpcUrl: string, signature: string, fetchImpl: typeof fetch = fetch): Promise<Json | null> {
+  const r = await fetchImpl(rpcUrl, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getTransaction", params: [signature, { commitment: "confirmed", encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }] }),
+  });
+  const j = (await r.json()) as { result?: Json | null; error?: { message: string } };
+  if (j.error) throw new Error(j.error.message);
+  return j.result ?? null;
+}
+
+/**
+ * Pure check: the transaction succeeded, was signed by `from`, and contains one System Program
+ * transfer from `from` for every expected (to, lamports) pair (each instruction used once).
+ */
+export function checkBatchTransfers(tx: Json | null, from: string, expected: BatchTransfer[]): { ok: true } | { ok: false; reason: string; retryable?: boolean } {
+  if (!tx) return { ok: false, reason: "not found or not confirmed yet", retryable: true };
+  const meta = tx.meta as Json | undefined;
+  if (!meta || meta.err) return { ok: false, reason: "transaction failed" };
+  const msg = (tx.transaction as Json)?.message as Json;
+  const keys = ((msg?.accountKeys as (Json | string)[]) ?? []).map((k) => (typeof k === "string" ? { pubkey: k, signer: false } : { pubkey: String(k.pubkey), signer: !!k.signer }));
+  if (!keys.some((k) => k.pubkey === from && k.signer)) return { ok: false, reason: "not signed by the payout wallet" };
+  const ixs = ((msg?.instructions as Json[]) ?? []).filter((i) => i.program === "system" && (i.parsed as Json)?.type === "transfer");
+  const pool = ixs.map((i) => (i.parsed as Json).info as Json).map((i) => ({ src: String(i.source), dst: String(i.destination), lamports: BigInt(String(i.lamports)) }));
+  for (const e of expected) {
+    const at = pool.findIndex((p) => p.src === from && p.dst === e.to && p.lamports === e.lamports);
+    if (at < 0) return { ok: false, reason: `missing transfer of ${e.lamports} lamports to ${e.to}` };
+    pool.splice(at, 1);
+  }
+  return { ok: true };
+}

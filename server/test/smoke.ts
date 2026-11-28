@@ -1,0 +1,82 @@
+/** Smoke tests: batch payout verification, admin gate, ledger hydrate, server results/points (needs DATABASE_URL to a TEST branch). */
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { neon } from "@neondatabase/serverless";
+import { checkBatchTransfers } from "../paid/chain";
+import { makeHandler } from "../http";
+import { PaidLedger } from "../paid/ledger";
+import { recordMatch, ensureSc3Schema } from "../sc3";
+
+const A = "Own1111111111111111111111111111111111111111", B = "Win2222222222222222222222222222222222222222", C = "Ref3333333333333333333333333333333333333333";
+const tx = (ixs: unknown[], signer = A, err: unknown = null) => ({ meta: { err }, transaction: { message: { accountKeys: [{ pubkey: signer, signer: true }, { pubkey: B, signer: false }], instructions: ixs } } });
+const ix = (src: string, dst: string, l: number) => ({ program: "system", parsed: { type: "transfer", info: { source: src, destination: dst, lamports: l } } });
+
+// A. batch check
+assert.equal(checkBatchTransfers(tx([ix(A, B, 5), ix(A, C, 7)]), A, [{ to: B, lamports: 5n }, { to: C, lamports: 7n }]).ok, true);
+assert.equal(checkBatchTransfers(tx([ix(A, B, 5)]), A, [{ to: B, lamports: 5n }, { to: B, lamports: 5n }]).ok, false, "each ix used once");
+assert.equal(checkBatchTransfers(tx([ix(A, B, 4)]), A, [{ to: B, lamports: 5n }]).ok, false, "amount");
+assert.equal(checkBatchTransfers(tx([ix(A, B, 5)], C), A, [{ to: B, lamports: 5n }]).ok, false, "signer");
+assert.equal(checkBatchTransfers(tx([ix(A, B, 5)], A, { x: 1 }), A, [{ to: B, lamports: 5n }]).ok, false, "failed tx");
+assert.equal(checkBatchTransfers(null, A, []).ok, false);
+console.log("A batch verify ok");
+
+async function main() {
+  // B. admin gate + batch endpoint against a stub ledger
+  const cfg = { enabled: true, cluster: "devnet", rpcUrl: "x", treasury: A, usdcMint: "", solUsdRate: 0, rakeBps: 1111, adminKey: "k".repeat(32), dynamicEnvironmentId: "e", allowlist: [], blockedRegions: [], maxEntriesPerDay: 10, maxDailyUsd: 50, maxTier: "whale", fillTimeoutMs: 1e6, currencies: ["SOL"] } as never;
+  const chain = { verify: async () => ({ ok: false, reason: "x" }), findSignature: async () => null } as never;
+  const led = new PaidLedger(cfg, chain);
+  led.payouts.set("pay_1", { id: "pay_1", kind: "prize", wallet: B, currency: "SOL", amount: "5", usd: 0, entryIds: [], status: "due", createdAt: 1 });
+  led.payouts.set("pay_2", { id: "pay_2", kind: "refund", wallet: C, currency: "SOL", amount: "7", usd: 0, entryIds: [], status: "due", createdAt: 2 });
+  const sig = "5".repeat(88);
+  const h = makeHandler({ cfg, ledger: led, stats: () => ({}), originOk: () => true, adminWallets: [A],
+    verifyUser: async (t) => { if (t === "owner") return { userId: "u1", wallet: A }; if (t === "other") return { userId: "u2", wallet: C }; throw new Error("bad"); },
+    fetchTx: async () => tx([ix(A, B, 5), ix(A, C, 7)]) as never });
+  const srv = createServer(h); await new Promise<void>((r) => srv.listen(0, r));
+  const port = (srv.address() as { port: number }).port;
+  const call = (p: string, o: { key?: string; tok?: string; body?: unknown } = {}) => fetch(`http://127.0.0.1:${port}${p}`, { method: o.body ? "POST" : "GET",
+    headers: { ...(o.key ? { "x-admin-key": o.key } : {}), ...(o.tok ? { authorization: `Bearer ${o.tok}` } : {}), "content-type": "application/json" }, body: o.body ? JSON.stringify(o.body) : undefined });
+  assert.equal((await call("/admin/payouts")).status, 401);
+  assert.equal((await call("/admin/payouts", { key: "k".repeat(32) })).status, 401, "key alone not enough");
+  assert.equal((await call("/admin/payouts", { key: "k".repeat(32), tok: "other" })).status, 403, "non-admin wallet");
+  assert.equal((await call("/admin/payouts", { key: "x".repeat(32), tok: "owner" })).status, 401, "wallet alone not enough");
+  const ok = await call("/admin/payouts", { key: "k".repeat(32), tok: "owner" }); assert.equal(ok.status, 200);
+  assert.equal(((await ok.json()) as { payouts: unknown[] }).payouts.length, 2);
+  const bad = await call("/admin/payouts/batch", { key: "k".repeat(32), tok: "owner", body: { ids: ["pay_1"], signature: "short" } }); assert.equal(bad.status, 400);
+  const paid = await call("/admin/payouts/batch", { key: "k".repeat(32), tok: "owner", body: { ids: ["pay_1", "pay_2"], signature: sig } });
+  assert.equal(paid.status, 200, await paid.clone().text());
+  assert.equal(led.payouts.get("pay_1")!.status, "paid"); assert.equal(led.payouts.get("pay_2")!.signature, sig);
+  const health = await (await call("/health")).json() as { build: string }; assert.equal(health.build, "sc-beta-1");
+  srv.close();
+  console.log("B admin gate + batch ok");
+
+  if (!process.env.DATABASE_URL) { console.log("C/D skipped (no DATABASE_URL)"); return; }
+  const q = neon(process.env.DATABASE_URL);
+  // C. ledger hydrate from Neon + write-through
+  const led2 = new PaidLedger(cfg, chain);
+  await led2.hydrateFromNeon();
+  assert.equal(led2.durability.store, "neon"); assert.ok(led2.durability.entries >= 4, JSON.stringify(led2.durability));
+  led2.payouts.set("pay_test", { id: "pay_test", kind: "refund", wallet: B, currency: "SOL", amount: "1", usd: 0, entryIds: [], status: "due", createdAt: Date.now() });
+  led2.markBatchPaid(["pay_test"], sig); await led2.flush();
+  const [pt] = await q`SELECT status, signature FROM paid_payouts WHERE id='pay_test'` as { status: string; signature: string }[];
+  assert.equal(pt.status, "paid");
+  console.log("C ledger hydrate + write-through ok", led2.durability);
+
+  // D. server results -> points, quests, referral
+  await ensureSc3Schema();
+  const U1 = "test-user-1-" + Date.now(), U2 = "test-user-2-" + Date.now();
+  await q`INSERT INTO sc3_profiles (user_id, username) VALUES (${U1}, ${"t1" + Date.now().toString(36).slice(-6)}), (${U2}, ${"t2" + Date.now().toString(36).slice(-6)})`;
+  await q`INSERT INTO sc3_referrals (referee_id, referrer_id, code) VALUES (${U2}, ${U1}, 'TESTCODE')`;
+  const m = { matchId: "mt-" + Date.now(), deckId: "bomb-pops", format: "headsup", tier: "free", winBonus: 250,
+    players: [{ userId: U1, place: 1, field: 2, score: 900, correct: 7, best: 4 }, { userId: U2, place: 2, field: 2, score: 400, correct: 3, best: 2 }, { userId: "no-profile", place: 3, field: 3, score: 0, correct: 0, best: 0 }] };
+  assert.equal((await recordMatch(m)).recorded, 2);
+  assert.equal((await recordMatch(m)).recorded, 0, "idempotent");
+  const bal = async (u: string) => Number(((await q`SELECT balance FROM sc3_points WHERE user_id=${u}`) as { balance: string }[])[0]?.balance);
+  // U1: welcome 10000 + game (50+70+250) + play1 150 + win1 300 + referral 1000 + invite1 500
+  assert.equal(await bal(U1), 10000 + 370 + 150 + 300 + 1000 + 500);
+  // U2: welcome 10000 + game (50+30) + play1 150 + referral 1000
+  assert.equal(await bal(U2), 10000 + 80 + 150 + 1000);
+  const qs = await q`SELECT quest FROM sc3_quest_claims WHERE user_id=${U1} ORDER BY quest` as { quest: string }[];
+  assert.deepEqual(qs.map((r) => r.quest), ["invite1", "play1", "win1"]);
+  console.log("D results/points/quests/referral ok");
+}
+main().then(() => console.log("ALL OK")).catch((e) => { console.error(e); process.exit(1); });

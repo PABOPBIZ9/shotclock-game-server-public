@@ -67,6 +67,8 @@ export interface MatchPlayer {
   bot?: boolean;
   score: number;
   streak: number;
+  /** Longest correct-answer streak this match. */
+  best?: number;
   correct: number;
   eliminated: boolean;
   eliminatedAt?: number; // question index when eliminated
@@ -238,6 +240,7 @@ export class Match {
       p.score += gain;
       p.timeMs += correct && a ? Math.max(0, Math.min(total, a.at - (this.deadline - total))) : total;
       p.streak = correct ? p.streak + 1 : 0;
+      p.best = Math.max(p.best ?? 0, p.streak);
       if (correct) p.correct += 1;
       this.lastGains.set(p.id, gain);
     }

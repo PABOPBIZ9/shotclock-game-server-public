@@ -6,7 +6,9 @@ import { AVATARS } from "../src/shared/match";
 import { loadPaidConfig } from "./paid/config";
 import { PaidLedger } from "./paid/ledger";
 import { RpcChainVerifier } from "./paid/chain";
-import { dynamicWalletVerifier } from "./paid/auth";
+import { dynamicWalletVerifier, dynamicUserVerifier } from "./paid/auth";
+import { ENTRY_TIERS } from "../src/shared/config";
+import { ensureSc3Schema, recordMatch, sc3Enabled, sc3Probe } from "./sc3";
 import { makeHandler, makeOriginMatcher } from "./http";
 import { allBombPopsSnapshots, eventSnapshot, registerEvent, unregisterEvent } from "./events";
 
@@ -18,12 +20,34 @@ const cfg = loadPaidConfig();
 const ledger = cfg.enabled ? new PaidLedger(cfg, new RpcChainVerifier(cfg.rpcUrl), Date.now, process.env.LEDGER_FILE) : undefined;
 const verifyWallet = cfg.enabled ? dynamicWalletVerifier(cfg.dynamicEnvironmentId) : undefined;
 console.log(cfg.enabled ? `Paid entry ENABLED on ${cfg.cluster}` : `Paid entry disabled (${cfg.disabledReason})`);
+const envId = cfg.dynamicEnvironmentId || process.env.DYNAMIC_ENVIRONMENT_ID || "";
+const verifyUser = envId ? dynamicUserVerifier(envId) : undefined;
+const adminWallets = (process.env.ADMIN_WALLETS || cfg.treasury || "").split(",").map((s) => s.trim()).filter(Boolean);
+/** playerId -> verified Dynamic user id (set on hello with a valid login token). */
+const users = new Map<string, string>();
+let probe: { at: number; v: Record<string, unknown> } = { at: 0, v: {} };
 
 const lobby: Lobby = new Lobby(
   {
     now: () => Date.now(),
     emitMatch: (ids, snap) => ids.forEach((id) => io.to(id).emit("match", snap)),
     emitQueue: (id, info) => io.to(id).emit("queue", info),
+    onFinished: (m, info) => {
+      // Server-authoritative results: placings come from the match engine, never from the browser.
+      const groups = m.rankGroups();
+      const place = new Map<string, number>();
+      let n = 0;
+      for (const g of groups) { g.forEach((id) => place.set(id, n + 1)); n += g.length; }
+      const players = m.players.filter((p) => !p.bot && users.has(p.id)).map((p) => ({
+        userId: users.get(p.id)!, place: place.get(p.id) ?? m.players.length, field: m.players.length,
+        score: Math.round(p.score), correct: p.correct, best: p.best ?? 0,
+      }));
+      if (!players.length) return;
+      const winBonus = ENTRY_TIERS.find((t) => t.id === info.tier)?.pointsReward ?? 250;
+      recordMatch({ matchId: m.id + "-" + Date.now().toString(36), deckId: m.deck.id, format: m.format, tier: info.tier, winBonus, players })
+        .then((r) => console.log(`results ${m.id}: ${r.recorded} recorded`))
+        .catch((e) => console.warn("results write failed", (e as Error).message));
+    },
   },
   ledger,
   cfg.enabled,
@@ -38,6 +62,12 @@ const http = createServer(
     originOk,
     regionHeader: process.env.REGION_HEADER,
     lobbyInfo: () => lobby.lobbyInfo(),
+    verifyUser,
+    adminWallets,
+    health: async () => {
+      if (Date.now() - probe.at > 60_000) probe = { at: Date.now(), v: await sc3Probe() };
+      return { ledger: ledger ? ledger.durability : { store: "off" }, results: probe.v };
+    },
     events: {
       list: () => allBombPopsSnapshots(),
       get: (id) => eventSnapshot(id),
@@ -57,7 +87,7 @@ const cleanId = (s: unknown) => String(s ?? "").replace(/[^a-zA-Z0-9_-]/g, "").s
 io.on("connection", (socket) => {
   let seat: { id: string; name: string; avatar: string; wallet?: string } | null = null;
 
-  socket.on("hello", async (p: { name?: string; avatar?: string; walletToken?: string; playerId?: string }, ack?: (r: unknown) => void) => {
+  socket.on("hello", async (p: { name?: string; avatar?: string; walletToken?: string; authToken?: string; playerId?: string }, ack?: (r: unknown) => void) => {
     const name = clean(p?.name, 18) || `Guest${Math.floor(Math.random() * 9000 + 1000)}`;
     const avatar = AVATARS.includes(String(p?.avatar)) ? String(p?.avatar) : AVATARS[0];
     let wallet: string | undefined;
@@ -67,10 +97,15 @@ io.on("connection", (socket) => {
     const requested = cleanId(p?.playerId);
     // Prefer client auth id; fall back to socket id only for anonymous guests.
     const playerId = requested.length >= 2 ? requested : socket.id;
+    let signedIn = false;
+    const tok = p?.authToken || p?.walletToken;
+    if (tok && verifyUser) {
+      try { const u = await verifyUser(tok); users.set(playerId, u.userId); signedIn = true; } catch { users.delete(playerId); }
+    } else users.delete(playerId);
     seat = { id: playerId, name, avatar, wallet };
     socket.join(playerId);
     const resumed = lobby.resume(playerId);
-    ack?.({ ok: true, id: playerId, name, wallet: !!wallet, resumed: !!resumed });
+    ack?.({ ok: true, id: playerId, name, wallet: !!wallet, signedIn, resumed: !!resumed });
     if (resumed?.match) socket.emit("match", resumed.match);
     if (resumed?.queue) socket.emit("queue", resumed.queue);
     socket.emit("lobby", { queues: lobby.lobbyInfo(), stats: lobby.stats(), events: allBombPopsSnapshots() });
@@ -79,12 +114,17 @@ io.on("connection", (socket) => {
   socket.on("queue", (req: Record<string, unknown>, ack?: (r: unknown) => void) => {
     try {
       if (!seat) throw new Error("Say hello first");
-      // Soft launch: only Bomb Pops freeroll online tables; never invent bots.
+      // Soft launch: Bomb Pops only. Paid seats require verified ledger entry when enabled.
       const deckId = String(req?.deckId || "");
       const tier = String(req?.tier || "free");
       if (deckId && deckId !== "bomb-pops") throw new Error("Soft launch online play is Bomb Pops only");
-      if (tier !== "free") throw new Error("Paid entry is coming soon. Free freeroll / practice only for now.");
-      const key = lobby.join({ ...seat, entryId: req?.entryId ? String(req.entryId) : undefined }, { ...req, deckId: deckId || "bomb-pops", tier: "free" } as never);
+      if (tier !== "free" && !(cfg.enabled && ledger)) {
+        throw new Error("Paid entry is not available yet. Free freeroll / practice only for now.");
+      }
+      const key = lobby.join(
+        { ...seat, entryId: req?.entryId ? String(req.entryId) : undefined },
+        { ...req, deckId: deckId || "bomb-pops", tier } as never,
+      );
       ack?.({ ok: true, key });
     } catch (e) {
       ack?.({ ok: false, error: (e as Error).message });
@@ -103,4 +143,14 @@ io.on("connection", (socket) => {
 setInterval(() => lobby.tick(), 250);
 setInterval(() => io.emit("lobby", { queues: lobby.lobbyInfo(), stats: lobby.stats(), events: allBombPopsSnapshots() }), 3000);
 
-http.listen(PORT, "0.0.0.0", () => console.log(`SHOTCLOCK game server on :${PORT}`));
+async function boot() {
+  if (ledger) {
+    try {
+      await Promise.race([ledger.hydrateFromNeon(), new Promise((_, rej) => setTimeout(() => rej(new Error("hydrate timeout")), 20_000))]);
+      console.log(`Paid ledger: ${ledger.durability.store}, ${ledger.durability.entries} entries, ${ledger.durability.payouts} payouts`);
+    } catch (e) { ledger.durability.lastError = (e as Error).message; console.warn("Paid ledger Neon hydrate failed", (e as Error).message); }
+  }
+  if (sc3Enabled()) await ensureSc3Schema().catch((e) => console.warn("results schema", (e as Error).message));
+  http.listen(PORT, "0.0.0.0", () => console.log(`SHOTCLOCK game server on :${PORT}`));
+}
+void boot();

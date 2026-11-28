@@ -5,7 +5,8 @@ import { ENTRY_TIERS, payoutTable } from "../src/shared/config";
 import { SNG_SIZES } from "../src/shared/match";
 import { publicPaidConfig, type PaidConfig } from "./paid/config";
 import type { PaidLedger } from "./paid/ledger";
-import type { WalletVerifier } from "./paid/auth";
+import type { WalletVerifier, UserVerifier } from "./paid/auth";
+import { checkBatchTransfers, fetchParsedTransaction } from "./paid/chain";
 
 export interface HttpDeps {
   cfg: PaidConfig;
@@ -17,6 +18,14 @@ export interface HttpDeps {
   /** Region from a trusted edge/geo header, e.g. set by your proxy. */
   regionHeader?: string;
   lobbyInfo?: () => unknown[];
+  /** Extra /health fields (build, ledger durability, results DB). */
+  health?: () => Promise<Record<string, unknown>>;
+  /** Verifies any Dynamic login (admin gate). */
+  verifyUser?: UserVerifier;
+  /** Solana wallets allowed to use /admin (with the admin key). Defaults to the treasury. */
+  adminWallets?: string[];
+  /** Test hook for on-chain batch verification. */
+  fetchTx?: (signature: string) => Promise<Record<string, unknown> | null>;
   events?: {
     list: () => unknown[];
     get: (id: string) => unknown;
@@ -26,6 +35,7 @@ export interface HttpDeps {
 }
 
 const MAX_BODY = 16_384;
+export const BUILD = "sc-beta-1";
 
 /** CORS_ORIGINS entries are exact origins or patterns where `*` matches letters, digits and dashes, or "*" for any. */
 export function makeOriginMatcher(origins: string[]) {
@@ -71,7 +81,10 @@ export function makeHandler(d: HttpDeps) {
       const url = new URL(req.url ?? "/", "http://x");
       const path = url.pathname;
       if (req.method === "OPTIONS") return send(204, {});
-      if (path === "/" || path === "/health") return send(200, { ok: true, service: "huddle-game-server", build: "webcrypto-1", node: process.version, ...d.stats() });
+      if (path === "/" || path === "/health") {
+        const extra = d.health ? await d.health().catch(() => ({})) : {};
+        return send(200, { ok: true, service: "huddle-game-server", build: BUILD, node: process.version, ...d.stats(), ...extra });
+      }
 
       if (path === "/queues" && req.method === "GET") {
         return send(200, { queues: d.lobbyInfo?.() ?? [], stats: d.stats() });
@@ -108,17 +121,48 @@ export function makeHandler(d: HttpDeps) {
       }
 
       if (path === "/paid/config") {
+        const due = d.ledger ? d.ledger.queue().filter((p) => p.status === "due").length : 0;
         return send(200, {
           ...publicPaidConfig(d.cfg),
           tiers: ENTRY_TIERS,
           payoutTables: Object.fromEntries([2, ...SNG_SIZES].map((n) => [n, payoutTable(n)])),
+          payoutsDue: due,
+          ledgerDurable: !!(process.env.DATABASE_URL || "").trim(),
+          clusterNote: d.cfg.cluster === "mainnet-beta" ? "mainnet" : "devnet-or-test",
         });
       }
 
       if (path.startsWith("/admin/")) {
+        // Two factors: the server admin key AND a Dynamic login whose Solana wallet is an admin wallet.
         if (!adminOk(req, d.cfg.adminKey)) return send(401, { error: "unauthorized" });
+        const token = String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+        if (!token || !d.verifyUser) return send(401, { error: "Sign in with the owner wallet" });
+        const who = await d.verifyUser(token).catch(() => null);
+        const allowed = (d.adminWallets ?? []).filter(Boolean);
+        if (!who?.wallet || !allowed.includes(who.wallet)) return send(403, { error: "This wallet is not an admin wallet" });
         if (!d.ledger) return send(503, { error: "paid entry disabled" });
-        if (req.method === "GET" && path === "/admin/payouts") return send(200, { payouts: d.ledger.queue() });
+        if (req.method === "GET" && path === "/admin/payouts") {
+          return send(200, { payouts: d.ledger.queue(), wallet: who.wallet, cluster: d.cfg.cluster, durability: d.ledger.durability });
+        }
+        if (req.method === "GET" && path === "/admin/export") return send(200, d.ledger.snapshot());
+        if (req.method === "POST" && path === "/admin/payouts/batch") {
+          const b = await body(req);
+          const ids = Array.isArray(b.ids) ? b.ids.map(String).slice(0, 40) : [];
+          const sig = String(b.signature ?? "");
+          if (!ids.length) return send(400, { error: "No payouts selected" });
+          if (!/^[1-9A-HJ-NP-Za-km-z]{64,90}$/.test(sig)) return send(400, { error: "Invalid signature" });
+          if (d.ledger.queue().some((p) => p.signature === sig && !ids.includes(p.id))) return send(400, { error: "Signature already used for other payouts" });
+          const items = ids.map((i) => d.ledger!.payouts.get(i));
+          if (items.some((p) => !p)) return send(404, { error: "Unknown payout" });
+          if (items.some((p) => p!.currency !== "SOL")) return send(400, { error: "Batch signing supports SOL payouts only" });
+          const due = items.filter((p) => p!.status === "due");
+          const tx = await (d.fetchTx ?? ((s: string) => fetchParsedTransaction(d.cfg.rpcUrl, s)))(sig);
+          const r = checkBatchTransfers(tx, who.wallet, due.map((p) => ({ to: p!.wallet, lamports: BigInt(p!.amount) })));
+          if (!r.ok) return send(r.retryable ? 409 : 400, { error: r.reason, retryable: !!r.retryable });
+          const done = d.ledger.markBatchPaid(due.map((p) => p!.id), sig);
+          await d.ledger.flush();
+          return send(200, { paid: done.map((p) => p.id), signature: sig });
+        }
         const m = path.match(/^\/admin\/payouts\/([\w-]+)\/paid$/);
         if (req.method === "POST" && m) {
           const b = await body(req);
@@ -131,7 +175,8 @@ export function makeHandler(d: HttpDeps) {
         if (!d.cfg.enabled || !d.ledger || !d.verifyWallet) return send(403, { error: "Paid entry is not available yet." });
         const token = String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
         const wallet = await d.verifyWallet(token);
-        const region = d.regionHeader ? String(req.headers[d.regionHeader] ?? "") : "";
+        // Only pass region when REGION_HEADER is configured; omit otherwise (UI geo-gates display).
+        const region = d.regionHeader ? String(req.headers[d.regionHeader] ?? "") : undefined;
         if (req.method === "POST" && path === "/paid/intents") {
           const b = await body(req);
           const r = d.ledger.createIntent({
