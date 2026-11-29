@@ -97,7 +97,7 @@ const lobby: Lobby = new Lobby(
       }
       social.dropRoom(`t:${m.id}`);
       if (!players.length) return;
-      const winBonus = ENTRY_TIERS.find((t) => t.id === info.tier)?.pointsReward ?? 250;
+      const winBonus = ENTRY_TIERS.find((t) => t.id === info.tier)?.pointsReward ?? 270;
       recordMatch({ matchId: m.id + "-" + Date.now().toString(36), deckId: m.deck.id, format: m.format, tier: info.tier, winBonus, players })
         .then((r) => console.log(`results ${m.id}: ${r.recorded} recorded`))
         .catch((e) => console.warn("results write failed", (e as Error).message));

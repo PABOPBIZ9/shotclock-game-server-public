@@ -69,13 +69,13 @@ export function solToLamports(sol: number): bigint {
 }
 
 export const ENTRY_TIERS: readonly EntryTier[] = [
-  { id: "free", label: "Freeroll", entrySol: 0, entryUsdc: 0, entry: 0, paid: false, pointsReward: 250, color: "jade" },
-  { id: "mini", label: "Mini", entrySol: 0.0135, entryUsdc: 0, entry: 0.0135, paid: true, pointsReward: 300, color: "mint" },
-  { id: "micro", label: "Micro", entrySol: 0.035, entryUsdc: 0, entry: 0.035, paid: true, pointsReward: 400, color: "sky" },
-  { id: "low", label: "Low", entrySol: 0.088, entryUsdc: 0, entry: 0.088, paid: true, pointsReward: 550, color: "violet" },
-  { id: "mid", label: "Mid", entrySol: 0.35, entryUsdc: 0, entry: 0.35, paid: true, pointsReward: 700, color: "gold" },
-  { id: "degen", label: "Degen", entrySol: 0.88, entryUsdc: 0, entry: 0.88, paid: true, pointsReward: 900, color: "orange" },
-  { id: "whale", label: "Whale", entrySol: 3.5, entryUsdc: 0, entry: 3.5, paid: true, pointsReward: 1200, color: "ember" },
+  { id: "free", label: "Freeroll", entrySol: 0, entryUsdc: 0, entry: 0, paid: false, pointsReward: 270, color: "jade" },
+  { id: "mini", label: "Mini", entrySol: 0.0135, entryUsdc: 0, entry: 0.0135, paid: true, pointsReward: 369, color: "mint" },
+  { id: "micro", label: "Micro", entrySol: 0.035, entryUsdc: 0, entry: 0.035, paid: true, pointsReward: 432, color: "sky" },
+  { id: "low", label: "Low", entrySol: 0.088, entryUsdc: 0, entry: 0.088, paid: true, pointsReward: 540, color: "violet" },
+  { id: "mid", label: "Mid", entrySol: 0.35, entryUsdc: 0, entry: 0.35, paid: true, pointsReward: 720, color: "gold" },
+  { id: "degen", label: "Degen", entrySol: 0.88, entryUsdc: 0, entry: 0.88, paid: true, pointsReward: 999, color: "orange" },
+  { id: "whale", label: "Whale", entrySol: 3.5, entryUsdc: 0, entry: 3.5, paid: true, pointsReward: 1188, color: "ember" },
 ];
 
 /** Resolve tier; legacy id "high" maps to Degen 0.88. */

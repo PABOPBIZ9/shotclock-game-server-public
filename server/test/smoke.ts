@@ -121,7 +121,7 @@ async function main() {
   led.payouts.set("pay_3", { id: "pay_3", kind: "prize", wallet: B, currency: "SOL", amount: "9", usd: 0, entryIds: [], status: "due", createdAt: 3 });
   assert.equal((await call(`/admin/payouts/pay_3/paid`, { key: K, tok: "owner", body: { signature: sig } })).status, 400, "mark-paid verifies on-chain (tx lacks this transfer)");
   assert.equal((await call(`/admin/payouts/${rf2.payout.id}/paid`, { key: K, tok: "owner", body: { signature: sig } })).status, 400, "refund amount mismatch rejected");
-  const health = await (await call("/health")).json() as { build: string }; assert.equal(health.build, "sc-beta-7");
+  const health = await (await call("/health")).json() as { build: string }; assert.equal(health.build, "sc-beta-8");
   srv.close();
   console.log("B admin gate + batch ok");
 
@@ -147,10 +147,10 @@ async function main() {
   assert.equal((await recordMatch(m)).recorded, 2);
   assert.equal((await recordMatch(m)).recorded, 0, "idempotent");
   const bal = async (u: string) => Number(((await q`SELECT balance FROM sc3_points WHERE user_id=${u}`) as { balance: string }[])[0]?.balance);
-  // U1: welcome 10000 + game (50+70+250) + play1 150 + win1 300 + referral 1000 + invite1 500
-  assert.equal(await bal(U1), 10000 + 370 + 150 + 300 + 1000 + 500);
-  // U2: welcome 10000 + game (50+30) + play1 150 + referral 1000
-  assert.equal(await bal(U2), 10000 + 80 + 150 + 1000);
+  // U1: welcome 10000 + game (54+63+250) + play1 180 + win1 369 + referral 3456 + invite1 540
+  assert.equal(await bal(U1), 10000 + 367 + 180 + 369 + 3456 + 540);
+  // U2: welcome 10000 + game (54+27) + play1 180 + referral 3456
+  assert.equal(await bal(U2), 10000 + 81 + 180 + 3456);
   const qs = await q`SELECT quest FROM sc3_quest_claims WHERE user_id=${U1} ORDER BY quest` as { quest: string }[];
   assert.deepEqual(qs.map((r) => r.quest), ["invite1", "play1", "win1"]);
   console.log("D results/points/quests/referral ok");

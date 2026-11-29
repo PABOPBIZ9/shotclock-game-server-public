@@ -6,11 +6,13 @@
 import { neon } from "@neondatabase/serverless";
 
 export const WELCOME = 10_000;
-export const GAME_BASE = 50;
-export const PER_CORRECT = 10;
+/** 18-theme point values (3, 6, 9, 18, 36, 108, 369, 3,456 …). Play points have no cash value. */
+export const GAME_BASE = 54;
+export const PER_CORRECT = 9;
 export const DAILY_REWARDED_GAMES = 30;
-export const QUESTS = { play1: 150, win1: 300, invite1: 500 } as const;
-export const REFERRAL_REWARD = 1_000;
+export const QUESTS = { play1: 180, win1: 369, invite1: 540 } as const;
+/** Both the inviter and the new player get this once the new player finishes their first game. */
+export const REFERRAL_REWARD = 3_456;
 /** Day boundaries for quests and leaderboards are Eastern Time. */
 const DAY = "(now() at time zone 'America/New_York')::date";
 

@@ -55,7 +55,7 @@ export interface HttpDeps {
 }
 
 const MAX_BODY = 16_384;
-export const BUILD = "sc-beta-7";
+export const BUILD = "sc-beta-8";
 
 /** CORS_ORIGINS entries are exact origins or patterns where `*` matches letters, digits and dashes, or "*" for any. */
 export function makeOriginMatcher(origins: string[]) {
@@ -204,7 +204,10 @@ export function makeHandler(d: HttpDeps) {
 
       if (path === "/paid/config") {
         const due = d.ledger ? d.ledger.queue().filter((p) => p.status === "due").length : 0;
+        const w = url.searchParams.get("wallet");
         return send(200, {
+          // Friends allowlist: count only (never the addresses). open = any signed-in wallet can buy in.
+          allowlist: { open: d.cfg.allowlist.length === 0, count: d.cfg.allowlist.length, ...(w ? { walletAllowed: d.cfg.allowlist.length === 0 || d.cfg.allowlist.includes(w) } : {}) },
           ...publicPaidConfig(d.cfg),
           tiers: ENTRY_TIERS,
           payoutTables: Object.fromEntries([2, ...SNG_SIZES].map((n) => [n, payoutTable(n)])),
@@ -304,6 +307,21 @@ export function makeHandler(d: HttpDeps) {
           return send(200, { payout });
         }
         return send(404, { error: "not found" });
+      }
+
+      // Dry run of a paid entry: runs every buy-in check for a table without creating an intent or touching the ledger.
+      // GET /paid/check?tableKey=headsup:regular:bomb-pops:2:mini&tier=mini&size=2[&wallet=<address>]
+      if (path === "/paid/check" && req.method === "GET") {
+        if (!d.cfg.enabled || !d.ledger) return send(200, { ok: false, reason: "Paid entry is not available yet." });
+        const q = url.searchParams;
+        const probe = q.get("wallet") || d.cfg.treasury;
+        try {
+          if (String(q.get("tableKey") ?? "").startsWith("mtt:")) { if (!d.mtt) throw new Error("tournaments unavailable"); d.mtt.checkPaidIntent(String(q.get("tableKey")), String(q.get("tier")), probe); }
+          const tier = d.ledger.checkIntent({ wallet: probe, tableKey: String(q.get("tableKey") ?? ""), size: Number(q.get("size")), tier: String(q.get("tier") ?? ""), currency: "SOL", ageConfirmed: true });
+          return send(200, { ok: true, tier: tier.id, entrySol: tier.entrySol, split: d.cfg.rakeBps > 0, rakeBps: d.cfg.rakeBps, walletChecked: !!q.get("wallet") });
+        } catch (e) {
+          return send(200, { ok: false, reason: (e as Error).message });
+        }
       }
 
       if (path.startsWith("/paid/")) {

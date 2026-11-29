@@ -1,7 +1,7 @@
 /** Tournament simulation: full Launch Day runs with simulated players on a fake clock (no sockets, no network). */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { MttDirector, launchDayDefs, mttPayoutTable, mttPlacesPaid, roundPlan, tableSizes, advanceCount, pidFor, MTT_RULES, bindMttSocket } from "../mtt";
+import { MttDirector, launchDayDefs, isSmallField, smallFieldPoints, SMALL_FIELD_MAX, mttPayoutTable, mttPlacesPaid, roundPlan, tableSizes, advanceCount, pidFor, MTT_RULES, bindMttSocket } from "../mtt";
 import { PaidLedger, base58 } from "../paid/ledger";
 import { prizePool } from "../../src/shared/config";
 
@@ -118,6 +118,39 @@ async function main() {
     assert.ok(r.emits.some((e) => e.ev === "mtt:match"));
     const dur = (t.finishedAt! - T0) / 60_000;
     console.log("freeroll 23 ok", { rounds, minutes: dur.toFixed(1), winner: prizes[0].name, breaksMin: MTT_RULES.finalBreakMs / 60_000 });
+
+  // ---- small-field freeroll (Rocket Hour style): 4 registered, 1 no-show -> every player who played places; Launch Day keeps the normal table
+  {
+    assert.equal(isSmallField({ paid: false, id: "rocket-free-x" }, 5), true);
+    assert.equal(isSmallField({ paid: false, id: "rocket-free-x" }, SMALL_FIELD_MAX + 1), false);
+    assert.equal(isSmallField({ paid: false, id: "launch-free" }, 3), false);
+    assert.equal(isSmallField({ paid: true, id: "nightly-mini-x" }, 3), false);
+    now = T0 - 2 * 3_600_000;
+    const r = rig();
+    const def = { id: "rocket-free-test", name: "Rocket Hour Freeroll · Unlimited", short: "Rocket Hour", series: "Rocket Hour", tier: "free" as const, tierLabel: "Freeroll", entrySol: 0, paid: false, startAt: T0, minPlayers: 2, maxPlayers: 2000 };
+    const { Tournament } = await import("../mtt");
+    r.d.events.set(def.id, new Tournament(def)); r.d.freeRegs.set(def.id, new Map());
+    const skill = new Map<string, number>();
+    for (let i = 0; i < 4; i++) {
+      await r.d.register(def.id, { userId: `sf${i}`, name: `SF ${i}` });
+      const pid = pidFor(`u:sf${i}`);
+      if (i > 0) r.online.add(pid);
+      skill.set(pid, 0.5 + i / 10);
+    }
+    const s0 = r.d.summary(def.id) as { smallField?: { active: boolean }; placesPaid: number; freerollPrizes?: number[] };
+    assert.equal(s0.smallField?.active, true);
+    assert.equal(s0.placesPaid, 4);
+    assert.deepEqual(s0.freerollPrizes, [5000, 3000, 2000, 1188]);
+    now = T0 + 1; r.d.tick();
+    const t = run(r, def.id, skill);
+    assert.equal(t.phase, "finished");
+    const parts = [...t.parts.values()];
+    const noShow = t.parts.get(pidFor("u:sf0"))!;
+    assert.ok(!noShow.prizePts, "no-show gets nothing");
+    const played = parts.filter((p) => p !== noShow);
+    assert.ok(played.every((p) => p.prizePts === smallFieldPoints(p.place!)), "everyone who played places");
+    console.log("small-field freeroll ok", played.map((p) => [p.place, p.prizePts]));
+  }
   }
 
   // ---- paid micro: 40 players -> settle payouts; whale: 2 players -> cancel + refunds
@@ -134,12 +167,12 @@ async function main() {
       r.online.add(pid); skill.set(pid, 0.5 + (i % 7) / 14);
     }
     // same wallet can't enter a second Launch Day event (they run together) or the same one twice
-    assert.throws(() => r.d.checkPaidIntent("mtt:launch-low", "low", ws[0]), /already in/);
+    assert.throws(() => r.d.checkPaidIntent("mtt:launch-low", "low", ws[0]), /already (in|registered for)/);
     assert.throws(() => r.ledger.createIntent({ wallet: ws[0], tableKey: "mtt:launch-micro", size: 9, tier: "micro", currency: "SOL", ageConfirmed: true }), /Already entered/);
     assert.throws(() => r.d.checkPaidIntent("mtt:launch-micro", "low", wallet()), /Wrong buy-in/);
     // freeroll registrant whose paid entry is linked can't double up
     await r.d.register("launch-free", { userId: "solo", name: "Solo" });
-    await assert.rejects(() => r.d.register("launch-free", { userId: "pu0", wallet: ws[0], name: "x" }), /already in/);
+    await assert.rejects(() => r.d.register("launch-free", { userId: "pu0", wallet: ws[0], name: "x" }), /already (in|registered for)/);
     // tournament entries are never auto-refunded by the 30-min unfilled-table sweep
     now += 60 * 60_000; assert.equal(r.ledger.refundUnfilled().length, 0);
     const w2 = [wallet(), wallet()];

@@ -139,7 +139,8 @@ export class PaidLedger {
     return solToLamports(human);
   }
 
-  createIntent(input: { wallet: string; tableKey: string; size: number; tier: string; currency: "USDC" | "SOL"; ageConfirmed: boolean; region?: string }) {
+  /** Every check createIntent runs, without creating anything. Throws the same errors. Used by createIntent and the public dry-run (/paid/check). */
+  checkIntent(input: { wallet: string; tableKey: string; size: number; tier: string; currency: "USDC" | "SOL"; ageConfirmed: boolean; region?: string }) {
     if (!this.cfg.enabled) throw new Error("Paid entry is disabled");
     if (!isAddress(input.wallet)) throw new Error("Invalid wallet");
     if (this.isBlocked?.(input.wallet)) throw new Error("This wallet cannot enter paid tables. Contact support.");
@@ -169,7 +170,11 @@ export class PaidLedger {
     if (mine.length >= this.cfg.maxEntriesPerDay) throw new Error("Daily entry limit reached");
     if (mine.reduce((s, e) => s + e.usd, 0) + tier.entry > this.cfg.maxDailyUsd) throw new Error("Daily spend limit reached");
     if (mine.some((e) => e.tableKey === input.tableKey && (e.status === "paid" || e.status === "pending"))) throw new Error("Already entered this table");
+    return tier;
+  }
 
+  createIntent(input: { wallet: string; tableKey: string; size: number; tier: string; currency: "USDC" | "SOL"; ageConfirmed: boolean; region?: string }) {
+    const tier = this.checkIntent(input);
     const stakeHuman = input.currency === "SOL" ? tier.entrySol : (tier.entryUsdc || tier.entry);
     const e: Entry = {
       id: id("ent"), wallet: input.wallet, tableKey: input.tableKey, size: input.size, tier: tier.id,

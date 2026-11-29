@@ -138,6 +138,16 @@ export function freerollPoints(place: number, paid: number) {
   return [5000, 3000, 2000][place - 1] ?? 1000;
 }
 
+/**
+ * Small-field freerolls: when a FREE scheduled tournament (not Launch Day) has SMALL_FIELD_MAX or fewer players,
+ * nobody busts out empty-handed: every finisher gets PlayPoints, scaled by finish. Paid SOL events never change.
+ */
+export const SMALL_FIELD_MAX = 5;
+export const SMALL_FIELD_POINTS = [5000, 3000, 2000, 1188, 900];
+export const smallFieldEligible = (d: { paid: boolean; id: string }) => !d.paid && !d.id.startsWith("launch-");
+export const isSmallField = (d: { paid: boolean; id: string }, n: number) => smallFieldEligible(d) && n >= 2 && n <= SMALL_FIELD_MAX;
+export const smallFieldPoints = (place: number) => SMALL_FIELD_POINTS[place - 1] ?? SMALL_FIELD_POINTS[SMALL_FIELD_POINTS.length - 1];
+
 /** PlayPoints for taking part (before the OG/beta multiplier), awarded once round 1 ends and only to players who answered at least one question. Registering alone earns nothing, so sign-ups can't be farmed. */
 export const REG_POINTS: Record<string, number> = { free: 250, mini: 300, micro: 500, low: 1000, mid: 2500, degen: 6000, whale: 20000 };
 /** Shown when a player tries to join a second event that starts at the same moment. Names the event they're already in. */
@@ -197,6 +207,8 @@ export class Tournament {
   cancelReason?: string;
   finishedAt?: number;
   seq = 0;
+  /** Players who answered at least one question in round 1. */
+  played?: Set<string>;
   constructor(public def: MttDef) {}
 
   alive() { return [...this.parts.values()].filter((p) => p.outRound === undefined); }
@@ -431,6 +443,7 @@ export class MttDirector {
     if (r.n === 1) {
       // Participation points: only for players who actually answered in round 1 (same key as the old sign-up award, so nobody is paid twice).
       const played = new Set(r.tables.flatMap((m) => m.players.filter((p) => (p.answeredQs ?? 0) > 0).map((p) => p.id)));
+      t.played = played;
       for (const p of t.parts.values()) if (played.has(p.pid)) void this.awardTo(p, `mtt:reg:${t.def.id}`, REG_POINTS[t.def.tier] ?? 250, "mtt:played");
     }
     if (r.final) {
@@ -488,8 +501,10 @@ export class MttDirector {
         return { wallet: p.wallet!, amount: s.amount, place: s.place, entryIds: p.entryId ? [p.entryId] : [] };
       }));
     } else {
+      const small = isSmallField(t.def, field);
       for (const p of t.parts.values()) {
-        const pts = freerollPoints(p.place!, paidPlaces);
+        // Small field: everyone who actually played places (idle sign-ups get nothing, so it can't be farmed).
+        const pts = small ? (t.played?.has(p.pid) ? smallFieldPoints(p.place!) : 0) : freerollPoints(p.place!, paidPlaces);
         if (pts) { p.prizePts = pts; void this.awardTo(p, `mtt:prize:${t.def.id}`, pts, "mtt:prize"); }
       }
     }
@@ -574,8 +589,12 @@ export class MttDirector {
       round: r?.n ?? 0, final: !!r?.final, tables: r?.tables.length ?? 0, nextAt: t.nextAt,
       plan: roundPlan(t.parts.size || n),
       pool: pool ? { gross: pool.gross, net: pool.net, rake: pool.rake } : null,
-      placesPaid: mttPlacesPaid(field), payoutTable: mttPayoutTable(field),
-      freerollPrizes: t.def.paid ? undefined : Array.from({ length: mttPlacesPaid(field) }, (_, i) => freerollPoints(i + 1, mttPlacesPaid(field))),
+      placesPaid: isSmallField(t.def, field) ? field : mttPlacesPaid(field), payoutTable: mttPayoutTable(field),
+      freerollPrizes: t.def.paid ? undefined : isSmallField(t.def, field)
+        ? Array.from({ length: field }, (_, i) => smallFieldPoints(i + 1))
+        : Array.from({ length: mttPlacesPaid(field) }, (_, i) => freerollPoints(i + 1, mttPlacesPaid(field))),
+      /** Free events (not Launch Day): with SMALL_FIELD_MAX or fewer players, everyone places. */
+      smallField: smallFieldEligible(t.def) ? { max: SMALL_FIELD_MAX, active: n <= SMALL_FIELD_MAX, points: SMALL_FIELD_POINTS } : undefined,
       regPoints: REG_POINTS[t.def.tier] ?? 250,
       players: (t.parts.size ? [...t.parts.values()] : regs).slice(0, 300).map((p) => p.name),
       rules: { secondsPerQ: SPEEDS[MTT_RULES.speed].seconds, questionsPerRound: 12, tableMax: MTT_RULES.tableMax, breakMin: MTT_RULES.breakMs / 60_000, finalBreakMin: MTT_RULES.finalBreakMs / 60_000, advance: "Top third (min 6) of each round", finalTable: MTT_RULES.finalTableMax },
