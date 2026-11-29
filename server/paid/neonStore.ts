@@ -29,6 +29,8 @@ async function createPaidSchema() {
     reference TEXT NOT NULL UNIQUE, recipient TEXT NOT NULL, mint TEXT, status TEXT NOT NULL,
     signature TEXT UNIQUE, created_at TIMESTAMPTZ NOT NULL, paid_at TIMESTAMPTZ, match_id TEXT
   )`;
+  await q`ALTER TABLE paid_entries ADD COLUMN IF NOT EXISTS fee_recipient TEXT`;
+  await q`ALTER TABLE paid_entries ADD COLUMN IF NOT EXISTS fee_amount TEXT`;
   await q`CREATE TABLE IF NOT EXISTS paid_payouts (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, wallet TEXT NOT NULL, currency TEXT NOT NULL,
     amount TEXT NOT NULL, usd DOUBLE PRECISION NOT NULL, place INT, match_id TEXT,
@@ -57,6 +59,7 @@ function rowToEntry(r: Record<string, unknown>): Entry {
     id: String(r.id), wallet: String(r.wallet), tableKey: String(r.table_key), size: Number(r.size),
     tier: String(r.tier), currency: r.currency === "SOL" ? "SOL" : "USDC", usd: Number(r.usd),
     amount: String(r.amount), reference: String(r.reference), recipient: String(r.recipient),
+    feeRecipient: r.fee_recipient ? String(r.fee_recipient) : undefined, feeAmount: r.fee_amount ? String(r.fee_amount) : undefined,
     mint: r.mint ? String(r.mint) : undefined, status: String(r.status) as Entry["status"],
     signature: r.signature ? String(r.signature) : undefined,
     createdAt: new Date(String(r.created_at)).getTime(),
@@ -80,11 +83,11 @@ export async function upsertEntry(e: Entry) {
   await q`
     INSERT INTO paid_entries (
       id, wallet, table_key, size, tier, currency, usd, amount, reference, recipient, mint,
-      status, signature, created_at, paid_at, match_id
+      status, signature, created_at, paid_at, match_id, fee_recipient, fee_amount
     ) VALUES (
       ${e.id}, ${e.wallet}, ${e.tableKey}, ${e.size}, ${e.tier}, ${e.currency}, ${e.usd}, ${e.amount},
       ${e.reference}, ${e.recipient}, ${e.mint ?? null}, ${e.status}, ${e.signature ?? null},
-      ${new Date(e.createdAt).toISOString()}, ${e.paidAt ? new Date(e.paidAt).toISOString() : null}, ${e.matchId ?? null}
+      ${new Date(e.createdAt).toISOString()}, ${e.paidAt ? new Date(e.paidAt).toISOString() : null}, ${e.matchId ?? null}, ${e.feeRecipient ?? null}, ${e.feeAmount ?? null}
     )
     ON CONFLICT (id) DO UPDATE SET
       status = EXCLUDED.status, signature = EXCLUDED.signature, paid_at = EXCLUDED.paid_at, match_id = EXCLUDED.match_id

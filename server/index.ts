@@ -22,7 +22,8 @@ const verifyWallet = cfg.enabled ? dynamicWalletVerifier(cfg.dynamicEnvironmentI
 console.log(cfg.enabled ? `Paid entry ENABLED on ${cfg.cluster}` : `Paid entry disabled (${cfg.disabledReason})`);
 const envId = cfg.dynamicEnvironmentId || process.env.DYNAMIC_ENVIRONMENT_ID || "";
 const verifyUser = envId ? dynamicUserVerifier(envId) : undefined;
-const adminWallets = (process.env.ADMIN_WALLETS || cfg.treasury || "").split(",").map((s) => s.trim()).filter(Boolean);
+// Default admin wallets: the buy-in wallet signs payouts; legacy treasuries stay allowed so refunds of entries paid to the old wallet can still be signed.
+const adminWallets = (process.env.ADMIN_WALLETS || [cfg.treasury, ...cfg.legacyTreasuries].join(",")).split(",").map((s) => s.trim()).filter(Boolean);
 /** playerId -> verified Dynamic user id (set on hello with a valid login token). */
 const users = new Map<string, string>();
 let probe: { at: number; v: Record<string, unknown> } = { at: 0, v: {} };

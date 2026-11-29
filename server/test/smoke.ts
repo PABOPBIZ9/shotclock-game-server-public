@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { neon } from "@neondatabase/serverless";
-import { checkBatchTransfers } from "../paid/chain";
+import { checkBatchTransfers, checkParsedTransaction } from "../paid/chain";
+import { WALLETS, isSolanaPubkey, walletsAreValid } from "../../src/shared/wallets";
 import { makeHandler } from "../http";
 import { PaidLedger } from "../paid/ledger";
 import { recordMatch, ensureSc3Schema } from "../sc3";
@@ -19,6 +20,30 @@ assert.equal(checkBatchTransfers(tx([ix(A, B, 5)], C), A, [{ to: B, lamports: 5n
 assert.equal(checkBatchTransfers(tx([ix(A, B, 5)], A, { x: 1 }), A, [{ to: B, lamports: 5n }]).ok, false, "failed tx");
 assert.equal(checkBatchTransfers(null, A, []).ok, false);
 console.log("A batch verify ok");
+// A2. split entry verification (one tx, two transfers) + legacy single transfer
+{
+  const BUY = WALLETS.buyins.solana, FEE = WALLETS.fees.solana, OLD = WALLETS.legacySolanaTreasuries[0], REF = "Ref4444444444444444444444444444444444444444";
+  const total = 35_000_000n, fee = (total * 1111n) / 10_000n, buyin = total - fee;
+  const ptx = (ixs: unknown[], err: unknown = null) => ({ meta: { err, preBalances: [0, 0, 0, 0], postBalances: [0, 0, 0, 0] }, transaction: { message: { accountKeys: [{ pubkey: A, signer: true }, { pubkey: BUY }, { pubkey: FEE }, { pubkey: REF }], instructions: ixs } } });
+  const exp = { signature: "s", reference: REF, recipient: BUY, currency: "SOL" as const, amount: total, fee: { recipient: FEE, lamports: fee } };
+  const good = [ix(A, BUY, Number(buyin)), ix(A, FEE, Number(fee))];
+  assert.equal(checkParsedTransaction(ptx(good), exp).ok, true, "split ok");
+  assert.equal(checkParsedTransaction(ptx([ix(A, BUY, Number(total))]), exp).ok, false, "single transfer rejected for split entry");
+  assert.equal(checkParsedTransaction(ptx([ix(A, BUY, Number(buyin)), ix(A, FEE, Number(fee) - 1)]), exp).ok, false, "fee short by 1");
+  assert.equal(checkParsedTransaction(ptx([ix(A, BUY, Number(buyin) - 1), ix(A, FEE, Number(fee))]), exp).ok, false, "buy-in short by 1");
+  assert.equal(checkParsedTransaction(ptx([ix(A, BUY, Number(buyin)), ix(A, C, Number(fee))]), exp).ok, false, "fee to wrong wallet");
+  assert.equal(checkParsedTransaction(ptx([ix(A, C, Number(buyin)), ix(A, FEE, Number(fee))]), exp).ok, false, "buy-in to wrong wallet");
+  assert.equal(checkParsedTransaction(ptx([ix(B, BUY, Number(buyin)), ix(B, FEE, Number(fee))]), exp).ok, false, "transfers not from payer");
+  assert.equal(checkParsedTransaction(ptx(good, { x: 1 }), exp).ok, false, "failed tx");
+  assert.equal(checkParsedTransaction(ptx(good), { ...exp, reference: "Nope5555555555555555555555555555555555555555" }).ok, false, "reference missing");
+  const ltx = { meta: { err: null, preBalances: [9e9, 0, 0], postBalances: [9e9 - 35_000_000, 35_000_000, 0] }, transaction: { message: { accountKeys: [{ pubkey: A }, { pubkey: OLD }, { pubkey: REF }], instructions: [] } } };
+  assert.equal(checkParsedTransaction(ltx, { signature: "s", reference: REF, recipient: OLD, currency: "SOL", amount: total }).ok, true, "legacy single transfer");
+  assert.equal(walletsAreValid().ok, true, "wallet registry valid");
+  assert.equal(isSolanaPubkey("not-a-key"), false); assert.equal(isSolanaPubkey(WALLETS.buyins.evm), false);
+  assert.equal(fee, 3_888_500n); assert.equal(buyin + fee, total);
+}
+console.log("A2 split + legacy verify ok");
+
 
 async function main() {
   // B. admin gate + batch endpoint against a stub ledger
@@ -62,7 +87,7 @@ async function main() {
   led.payouts.set("pay_3", { id: "pay_3", kind: "prize", wallet: B, currency: "SOL", amount: "9", usd: 0, entryIds: [], status: "due", createdAt: 3 });
   assert.equal((await call(`/admin/payouts/pay_3/paid`, { key: K, tok: "owner", body: { signature: sig } })).status, 400, "mark-paid verifies on-chain (tx lacks this transfer)");
   assert.equal((await call(`/admin/payouts/${rf2.payout.id}/paid`, { key: K, tok: "owner", body: { signature: sig } })).status, 400, "refund amount mismatch rejected");
-  const health = await (await call("/health")).json() as { build: string }; assert.equal(health.build, "sc-beta-2");
+  const health = await (await call("/health")).json() as { build: string }; assert.equal(health.build, "sc-beta-3");
   srv.close();
   console.log("B admin gate + batch ok");
 

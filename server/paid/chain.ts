@@ -9,6 +9,8 @@ export interface PaymentExpectation {
   /** Base units: lamports for SOL, 6-decimal micro-units for USDC. */
   amount: bigint;
   mint?: string;
+  /** SOL split entries: exact fee transfer expected in the same transaction (recipient gets amount - fee). */
+  fee?: { recipient: string; lamports: bigint };
 }
 
 export type VerifyResult =
@@ -81,6 +83,18 @@ export function checkParsedTransaction(tx: Json | null, exp: PaymentExpectation)
   const keys = ((msg?.accountKeys as (Json | string)[]) ?? []).map((k) => (typeof k === "string" ? k : String(k.pubkey)));
   if (!keys.includes(exp.reference)) return { ok: false, reason: "reference key not in transaction" };
   const payer = keys[0];
+
+  if (exp.currency === "SOL" && exp.fee) {
+    // Split entry: one transaction, two System Program transfers from the payer, each for the exact lamports.
+    const ixs = ((msg?.instructions as Json[]) ?? []).filter((i) => i.program === "system" && (i.parsed as Json)?.type === "transfer");
+    const xfers = ixs.map((i) => (i.parsed as Json).info as Json).map((i) => ({ src: String(i.source), dst: String(i.destination), lamports: BigInt(String(i.lamports)) }));
+    const toBuyin = exp.amount - exp.fee.lamports;
+    if (toBuyin <= 0n) return { ok: false, reason: "invalid split" };
+    const has = (dst: string, l: bigint) => xfers.some((x) => x.src === payer && x.dst === dst && x.lamports === l);
+    if (!has(exp.recipient, toBuyin)) return { ok: false, reason: `buy-in transfer of ${toBuyin} lamports to the buy-in wallet missing` };
+    if (!has(exp.fee.recipient, exp.fee.lamports)) return { ok: false, reason: `fee transfer of ${exp.fee.lamports} lamports to the fee wallet missing` };
+    return { ok: true, payer, amount: exp.amount };
+  }
 
   if (exp.currency === "SOL") {
     const idx = keys.indexOf(exp.recipient);

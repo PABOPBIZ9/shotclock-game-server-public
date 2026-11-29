@@ -23,6 +23,9 @@ export interface Entry {
   amount: string; // base units as string (bigint)
   reference: string;
   recipient: string;
+  /** Split entries (SOL): the fee wallet and exact fee lamports paid in the same transaction. Absent on legacy single-transfer entries. */
+  feeRecipient?: string;
+  feeAmount?: string;
   mint?: string;
   status: EntryStatus;
   signature?: string;
@@ -162,9 +165,13 @@ export class PaidLedger {
       mint: input.currency === "USDC" ? this.cfg.usdcMint : undefined,
       status: "pending", createdAt: this.now(),
     };
+    if (e.currency === "SOL" && this.cfg.rakeBps > 0 && this.cfg.feeWallet) {
+      const fee = (BigInt(e.amount) * BigInt(this.cfg.rakeBps)) / 10_000n;
+      if (fee > 0n) { e.feeRecipient = this.cfg.feeWallet; e.feeAmount = fee.toString(); }
+    }
     this.entries.set(e.id, e);
     this.save();
-    return { entry: e, payUrl: solanaPayUrl(e), payoutTable: payoutTable(e.size), rakeBps: this.cfg.rakeBps };
+    return { entry: e, payUrl: e.feeRecipient ? undefined : solanaPayUrl(e), payoutTable: payoutTable(e.size), rakeBps: this.cfg.rakeBps };
   }
 
   /** Verify on-chain and credit exactly once. Idempotent. */
@@ -177,6 +184,7 @@ export class PaidLedger {
     if (this.usedSignatures.has(sig)) throw new Error("Signature already used");
     const r = await this.chain.verify({
       signature: sig, reference: e.reference, recipient: e.recipient, currency: e.currency, amount: BigInt(e.amount), mint: e.mint,
+      fee: e.feeRecipient && e.feeAmount ? { recipient: e.feeRecipient, lamports: BigInt(e.feeAmount) } : undefined,
     });
     if (!r.ok) throw new Error(`Payment not valid: ${r.reason}`);
     if (r.payer !== e.wallet) throw new Error("Payment must come from the entrant wallet");

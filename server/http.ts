@@ -36,7 +36,7 @@ export interface HttpDeps {
 }
 
 const MAX_BODY = 16_384;
-export const BUILD = "sc-beta-2";
+export const BUILD = "sc-beta-3";
 
 /** CORS_ORIGINS entries are exact origins or patterns where `*` matches letters, digits and dashes, or "*" for any. */
 export function makeOriginMatcher(origins: string[]) {
@@ -148,11 +148,12 @@ export function makeHandler(d: HttpDeps) {
         if (req.method === "GET" && path === "/admin/ledger") {
           const entries = [...d.ledger.entries.values()].sort((a, b) => b.createdAt - a.createdAt);
           const payouts = d.ledger.queue().reverse();
-          const [prof, bal] = await Promise.all([lookupProfiles([...entries, ...payouts].map((x) => x.wallet)), treasuryBalance(d.cfg)]);
+          const [prof, bal, feeBal] = await Promise.all([lookupProfiles([...entries, ...payouts].map((x) => x.wallet)), treasuryBalance(d.cfg), treasuryBalance(d.cfg, fetch, d.cfg.feeWallet)]);
           const name = (w: string) => prof.get(w)?.username ?? null;
           return send(200, {
             cluster: d.cfg.cluster, treasury: d.cfg.treasury, rakeBps: d.cfg.rakeBps, wallet: who.wallet, durability: d.ledger.durability,
-            treasuryLamports: bal.lamports, treasuryError: bal.error ?? null, summary: summarize(entries, payouts), email: emailConfig(),
+            treasuryLamports: bal.lamports, treasuryError: bal.error ?? null,
+            feeWallet: d.cfg.feeWallet, feeLamports: feeBal.lamports, feeError: feeBal.error ?? null, legacyTreasuries: d.cfg.legacyTreasuries, summary: summarize(entries, payouts), email: emailConfig(),
             entries: entries.map((e) => ({ ...e, username: name(e.wallet) })),
             payouts: payouts.map((p) => ({ ...p, username: name(p.wallet) })),
           });

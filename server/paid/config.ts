@@ -3,6 +3,7 @@
  * The server never holds private keys: it only reads the public chain.
  */
 import { DEFAULT_BLOCKED_REGIONS, DEFAULT_RAKE_BPS, type TierId } from "../../src/shared/config";
+import { WALLETS, isSolanaPubkey } from "../../src/shared/wallets";
 
 export type Cluster = "devnet" | "testnet" | "mainnet-beta";
 
@@ -13,7 +14,12 @@ export interface PaidConfig {
   rpcUrl: string;
   /** Ordered failover list (rpcUrl first). */
   rpcUrls: string[];
+  /** Buy-in / prize pool wallet (env TREASURY_WALLET). Payouts and refunds are signed by it. */
   treasury: string;
+  /** Platform fee wallet (env FEE_WALLET). Receives the rake in the same transaction as the buy-in. */
+  feeWallet: string;
+  /** Old single-transfer treasuries still accepted for entries created before the split (env LEGACY_TREASURIES, comma-separated; TREASURY_ADDRESS is read as legacy). */
+  legacyTreasuries: string[];
   usdcMint: string;
   solUsdRate: number; // optional legacy FX; SOL buy-ins are fixed entrySol (not rate-quoted)
   rakeBps: number;
@@ -60,7 +66,9 @@ export function loadPaidConfig(env: Record<string, string | undefined> = process
     cluster,
     rpcUrl: rpcUrls[0],
     rpcUrls,
-    treasury: (env.TREASURY_ADDRESS ?? "").trim(),
+    treasury: (env.TREASURY_WALLET ?? WALLETS.buyins.solana).trim(),
+    feeWallet: (env.FEE_WALLET ?? WALLETS.fees.solana).trim(),
+    legacyTreasuries: [...new Set([...WALLETS.legacySolanaTreasuries, ...list(env.LEGACY_TREASURIES), ...list(env.TREASURY_ADDRESS)])].filter((a) => isSolanaPubkey(a)),
     usdcMint: env.USDC_MINT || USDC_MINTS[cluster],
     solUsdRate: Number(env.SOL_USD_RATE) || 0,
     rakeBps: Math.min(3000, Math.max(0, Number(env.RAKE_BPS ?? DEFAULT_RAKE_BPS))),
@@ -82,7 +90,9 @@ export function loadPaidConfig(env: Record<string, string | undefined> = process
   };
   if (!cfg.enabled) off("PAID_ENTRY_ENABLED is not true");
   if (cluster === "mainnet-beta" && (env.MAINNET_ACK ?? "").toLowerCase() !== "true") off("mainnet refused: set MAINNET_ACK=true only after legal review");
-  if (!isAddress(cfg.treasury)) off("TREASURY_ADDRESS missing or invalid");
+  if (!isSolanaPubkey(cfg.treasury)) off("TREASURY_WALLET is not a valid Solana address");
+  if (!isSolanaPubkey(cfg.feeWallet)) off("FEE_WALLET is not a valid Solana address");
+  if (cfg.feeWallet === cfg.treasury) off("FEE_WALLET must differ from TREASURY_WALLET");
   if (!cfg.adminKey || cfg.adminKey.length < 24) off("ADMIN_KEY missing or shorter than 24 chars");
   if (!cfg.dynamicEnvironmentId) off("DYNAMIC_ENVIRONMENT_ID missing");
   // Empty FRIENDS_ALLOWLIST = open to any Dynamic JWT-verified Solana wallet (not disabled).
@@ -98,6 +108,10 @@ export function publicPaidConfig(c: PaidConfig) {
     disabledReason: c.enabled ? undefined : "Paid entry is not available yet.",
     cluster: c.cluster,
     treasury: c.enabled ? c.treasury : undefined,
+    /** Entry = one transaction with two transfers: (entry - fee) -> treasury, fee -> feeWallet. */
+    feeWallet: c.enabled ? c.feeWallet : undefined,
+    split: c.enabled && c.rakeBps > 0,
+    legacyTreasuries: c.enabled ? c.legacyTreasuries : undefined,
     currencies: c.currencies,
     rakeBps: c.rakeBps,
     maxTier: c.maxTier,

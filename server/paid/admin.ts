@@ -30,14 +30,14 @@ export async function lookupProfiles(wallets: string[]): Promise<Map<string, Pro
   return out;
 }
 
-export async function treasuryBalance(cfg: PaidConfig, fetchImpl: typeof fetch = fetch): Promise<{ lamports: string | null; error?: string }> {
+export async function treasuryBalance(cfg: PaidConfig, fetchImpl: typeof fetch = fetch, address: string = cfg.treasury): Promise<{ lamports: string | null; error?: string }> {
   // Use the failover list when the config has one, else the single RPC URL.
   const urls = cfg.rpcUrls ?? [cfg.rpcUrl];
   let error = "no RPC";
   for (const url of urls) {
     try {
       const r = await fetchImpl(url, { method: "POST", signal: AbortSignal.timeout(8000), headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [cfg.treasury, { commitment: "confirmed" }] }) });
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [address, { commitment: "confirmed" }] }) });
       const j = (await r.json()) as { result?: { value: number }; error?: { message: string } };
       if (j.error) throw new Error(j.error.message);
       if (!j.result) throw new Error(`rpc ${r.status} without result`);
@@ -47,7 +47,7 @@ export async function treasuryBalance(cfg: PaidConfig, fetchImpl: typeof fetch =
   return { lamports: null, error };
 }
 
-type Totals = { collected: string; inPlay: string; prizesDue: string; prizesPaid: string; refundsDue: string; refundsPaid: string; fees: string; entries: number };
+type Totals = { collected: string; inPlay: string; prizesDue: string; prizesPaid: string; refundsDue: string; refundsPaid: string; fees: string; feesToFeeWallet: string; entries: number };
 
 /** Per-currency money summary in base units (lamports for SOL, micro-USDC for USDC), as strings. */
 export function summarize(entries: Entry[], payouts: Payout[]): Record<string, Totals> {
@@ -70,6 +70,8 @@ export function summarize(entries: Entry[], payouts: Payout[]): Record<string, T
       refundsDue: sum(refunds.filter((p) => p.status === "due")).toString(),
       refundsPaid: sum(refunds.filter((p) => p.status === "paid")).toString(),
       fees: (fees < 0n ? 0n : fees).toString(),
+      // Fee-wallet inflows: the exact fee transferred to the fee wallet by every verified split entry (kept even if the entry is later refunded).
+      feesToFeeWallet: confirmed.reduce((n, e) => n + BigInt(e.feeAmount ?? "0"), 0n).toString(),
       entries: confirmed.length,
     };
   }
