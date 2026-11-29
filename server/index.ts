@@ -8,7 +8,8 @@ import { PaidLedger } from "./paid/ledger";
 import { RpcChainVerifier } from "./paid/chain";
 import { dynamicWalletVerifier, dynamicUserVerifier } from "./paid/auth";
 import { ENTRY_TIERS } from "../src/shared/config";
-import { ensureSc3Schema, recordMatch, sc3Enabled, sc3Probe } from "./sc3";
+import { earnAward, ensureSc3Schema, mttNeonStore, recordMatch, sc3Enabled, sc3Probe, usernameFor } from "./sc3";
+import { MttDirector, bindMttSocket, launchDayDefs } from "./mtt";
 import { makeHandler, makeOriginMatcher } from "./http";
 import { allBombPopsSnapshots, eventSnapshot, registerEvent, unregisterEvent } from "./events";
 
@@ -54,6 +55,34 @@ const lobby: Lobby = new Lobby(
   cfg.enabled,
 );
 
+/** pid -> number of connected sockets (tournament presence). */
+const presence = new Map<string, number>();
+const mtt = new MttDirector(
+  launchDayDefs(),
+  {
+    now: () => Date.now(),
+    emit: (room, ev, data) => io.to(room).emit(ev, data),
+    online: (pid) => (presence.get(pid) ?? 0) > 0,
+    award: (userId, key, base, reason) => earnAward(userId, key, base, reason),
+    onTable: ({ eventId, tier, round, match, users: u }) => {
+      const groups = match.rankGroups();
+      const place = new Map<string, number>();
+      let n = 0;
+      for (const g of groups) { g.forEach((id) => place.set(id, n + 1)); n += g.length; }
+      const players = match.players.filter((p) => u.has(p.id)).map((p) => ({
+        userId: u.get(p.id)!, place: place.get(p.id) ?? match.players.length, field: match.players.length,
+        score: Math.round(p.score), correct: p.correct, best: p.best ?? 0,
+      }));
+      if (!players.length) return;
+      recordMatch({ matchId: `${eventId}-r${round}-${match.id}`, deckId: match.deck.id, format: "tournament", tier, winBonus: 0, players })
+        .catch((e) => console.warn("mtt results write failed", (e as Error).message));
+    },
+    log: (m) => console.log(m),
+  },
+  ledger,
+  sc3Enabled() ? mttNeonStore : undefined,
+);
+
 const http = createServer(
   makeHandler({
     cfg,
@@ -68,6 +97,14 @@ const http = createServer(
     health: async () => {
       if (Date.now() - probe.at > 60_000) probe = { at: Date.now(), v: await sc3Probe() };
       return { ledger: ledger ? ledger.durability : { store: "off" }, results: probe.v };
+    },
+    mtt: {
+      list: (who) => mtt.list(who),
+      get: (id, who) => (mtt.get(id) ? mtt.summary(id, who) : null),
+      register: async (eventId, who, entryId, name) => mtt.register(eventId, { ...who, name: (await usernameFor(who.userId)) || name || "Player" }, entryId),
+      unregister: (eventId, userId) => mtt.unregister(eventId, userId),
+      checkPaidIntent: (k, tier, wallet) => mtt.checkPaidIntent(k, tier, wallet),
+      admin: () => mtt.adminView(),
     },
     events: {
       list: () => allBombPopsSnapshots(),
@@ -87,6 +124,8 @@ const cleanId = (s: unknown) => String(s ?? "").replace(/[^a-zA-Z0-9_-]/g, "").s
 
 io.on("connection", (socket) => {
   let seat: { id: string; name: string; avatar: string; wallet?: string } | null = null;
+  /** Tournament presence/watch/answer; identities come only from the verified login. */
+  const mttSock = bindMttSocket(socket, mtt, presence);
 
   socket.on("hello", async (p: { name?: string; avatar?: string; walletToken?: string; authToken?: string; playerId?: string }, ack?: (r: unknown) => void) => {
     const name = clean(p?.name, 18) || `Guest${Math.floor(Math.random() * 9000 + 1000)}`;
@@ -100,9 +139,11 @@ io.on("connection", (socket) => {
     const playerId = requested.length >= 2 ? requested : socket.id;
     let signedIn = false;
     const tok = p?.authToken || p?.walletToken;
+    let mttWho: { userId?: string; wallet?: string } = {};
     if (tok && verifyUser) {
-      try { const u = await verifyUser(tok); users.set(playerId, u.userId); signedIn = true; } catch { users.delete(playerId); }
+      try { const u = await verifyUser(tok); users.set(playerId, u.userId); signedIn = true; mttWho = { userId: u.userId, wallet: u.wallet ?? wallet }; } catch { users.delete(playerId); }
     } else users.delete(playerId);
+    mttSock.setWho(mttWho);
     seat = { id: playerId, name, avatar, wallet };
     socket.join(playerId);
     const resumed = lobby.resume(playerId);
@@ -142,6 +183,8 @@ io.on("connection", (socket) => {
 });
 
 setInterval(() => lobby.tick(), 250);
+setInterval(() => mtt.tick(), 250);
+setInterval(() => { for (const t of mtt.events.values()) if (t.phase === "round" || t.phase === "break" || Date.now() > t.def.startAt - 3_600_000) io.to(`mtt:${t.def.id}`).emit("mtt:state", mtt.summary(t.def.id)); }, 3000);
 setInterval(() => io.emit("lobby", { queues: lobby.lobbyInfo(), stats: lobby.stats(), events: allBombPopsSnapshots() }), 3000);
 
 async function boot() {
@@ -152,6 +195,9 @@ async function boot() {
     } catch (e) { ledger.durability.lastError = (e as Error).message; console.warn("Paid ledger Neon hydrate failed", (e as Error).message); }
   }
   if (sc3Enabled()) await ensureSc3Schema().catch((e) => console.warn("results schema", (e as Error).message));
+  await Promise.race([mtt.hydrate(), new Promise((_, rej) => setTimeout(() => rej(new Error("mtt hydrate timeout")), 20_000))])
+    .catch((e) => { console.warn("Tournament registrations hydrate failed", (e as Error).message); mtt.ready = true; });
+  console.log(`Tournaments: ${[...mtt.events.values()].map((t) => `${t.def.id} ${mtt.registrants(t).length}`).join(", ")}`);
   http.listen(PORT, "0.0.0.0", () => console.log(`SHOTCLOCK game server on :${PORT}`));
 }
 void boot();

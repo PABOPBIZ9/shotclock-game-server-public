@@ -115,3 +115,65 @@ export async function sc3Probe() {
     return { db: true, sharedProfiles: !!r[0]?.profiles };
   } catch { return { db: true, sharedProfiles: false, error: true }; }
 }
+
+/** Username for a Dynamic user id (null when they haven't claimed one yet). */
+export async function usernameFor(userId: string): Promise<string | null> {
+  if (!sc3Enabled()) return null;
+  try {
+    const r = (await db()`SELECT username FROM sc3_profiles WHERE user_id = ${userId}`) as { username: string }[];
+    return r[0]?.username ?? null;
+  } catch { return null; }
+}
+
+/**
+ * PlayPoints through the site's earn ledger (sc3_earn): paid once per (user, key), with the same OG 2x / beta 1.5x multiplier.
+ * Only for users with a profile. Returns the points credited (0 if already paid).
+ */
+export async function earnAward(userId: string, key: string, base: number, reason: string) {
+  if (!sc3Enabled() || !(base > 0)) return 0;
+  await ensureSc3Schema();
+  const q = db();
+  await q`CREATE TABLE IF NOT EXISTS sc3_earn (user_id text NOT NULL, key text NOT NULL, cat text NOT NULL, points int NOT NULL,
+    day date NOT NULL DEFAULT (now() at time zone 'America/New_York')::date, at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (user_id, key))`;
+  const prof = (await q`SELECT member_no, created_at FROM sc3_profiles WHERE user_id = ${userId}`.catch(() => [])) as { member_no?: number; created_at?: string }[];
+  if (!prof.length) return 0;
+  const og = Number(process.env.OG_MEMBERS || 1000);
+  const betaEnd = Date.parse(process.env.BETA_END || "2027-03-01T00:00:00-05:00");
+  const p = prof[0];
+  const joined = p.created_at ? new Date(p.created_at).getTime() : Date.now();
+  const mult = Number(p.member_no) > 0 && Number(p.member_no) <= og ? 2 : joined < betaEnd ? 1.5 : 1;
+  const pts = Math.round(base * mult);
+  const rows = (await q`INSERT INTO sc3_earn (user_id, key, cat, points) VALUES (${userId}, ${key}, 'tournament', ${pts}) ON CONFLICT DO NOTHING RETURNING key`) as unknown[];
+  if (!rows.length) return 0;
+  await credit(userId, pts, `earn:${reason}`);
+  return pts;
+}
+
+/** Durable tournament registrations (free) and paid-entry -> profile links. */
+export const mttNeonStore = {
+  async ready() {
+    await db()`CREATE TABLE IF NOT EXISTS mtt_regs (event_id text NOT NULL, user_id text NOT NULL, name text NOT NULL, reg_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (event_id, user_id))`;
+    await db()`CREATE TABLE IF NOT EXISTS mtt_links (entry_id text PRIMARY KEY, event_id text NOT NULL, user_id text NOT NULL, name text NOT NULL, at timestamptz NOT NULL DEFAULT now())`;
+  },
+  async load() {
+    await this.ready();
+    const regs = (await db()`SELECT * FROM mtt_regs`) as { event_id: string; user_id: string; name: string; reg_at: string }[];
+    const links = (await db()`SELECT * FROM mtt_links`) as { entry_id: string; event_id: string; user_id: string; name: string }[];
+    return {
+      regs: regs.map((r) => ({ eventId: r.event_id, userId: r.user_id, name: r.name, regAt: new Date(r.reg_at).getTime() })),
+      links: links.map((l) => ({ eventId: l.event_id, entryId: l.entry_id, userId: l.user_id, name: l.name })),
+    };
+  },
+  async saveReg(r: { eventId: string; userId: string; name: string; regAt: number }) {
+    await this.ready();
+    await db()`INSERT INTO mtt_regs (event_id, user_id, name, reg_at) VALUES (${r.eventId}, ${r.userId}, ${r.name}, ${new Date(r.regAt).toISOString()}) ON CONFLICT DO NOTHING`;
+  },
+  async deleteReg(eventId: string, userId: string) {
+    await this.ready();
+    await db()`DELETE FROM mtt_regs WHERE event_id = ${eventId} AND user_id = ${userId}`;
+  },
+  async saveLink(l: { eventId: string; entryId: string; userId: string; name: string }) {
+    await this.ready();
+    await db()`INSERT INTO mtt_links (entry_id, event_id, user_id, name) VALUES (${l.entryId}, ${l.eventId}, ${l.userId}, ${l.name}) ON CONFLICT DO NOTHING`;
+  },
+};

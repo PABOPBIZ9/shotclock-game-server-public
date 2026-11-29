@@ -216,6 +216,8 @@ export class PaidLedger {
     const out: Payout[] = [];
     for (const e of this.entries.values()) {
       if (e.status === "pending" && now - e.createdAt > this.cfg.fillTimeoutMs) e.status = "expired";
+      // Scheduled tournament entries wait for their start time; they are refunded only if the event is cancelled (cancelTournament).
+      if (e.tableKey.startsWith("mtt:")) continue;
       if (e.status === "paid" && now - (e.paidAt ?? e.createdAt) > this.cfg.fillTimeoutMs) {
         e.status = "refund_due";
         const p: Payout = { id: id("pay"), kind: "refund", wallet: e.wallet, currency: e.currency, amount: e.amount, usd: e.usd, entryIds: [e.id], status: "due", createdAt: now };
@@ -292,6 +294,45 @@ export class PaidLedger {
     }
     this.save();
     return ps;
+  }
+
+  /** Rake in basis points (read-only). */
+  get rakeBps() { return this.cfg.rakeBps; }
+
+  /** Tournament cancelled (too few players, or interrupted): full refund for every confirmed entry. Idempotent. */
+  cancelTournament(eventId: string) {
+    const key = `mtt:${eventId}`;
+    const out: Payout[] = [];
+    for (const e of this.entries.values()) {
+      if (e.tableKey !== key || (e.status !== "paid" && e.status !== "seated")) continue;
+      if ([...this.payouts.values()].some((p) => p.kind === "refund" && p.entryIds.includes(e.id))) continue;
+      e.status = "refund_due";
+      const p: Payout = { id: id("pay"), kind: "refund", wallet: e.wallet, currency: e.currency, amount: e.amount, usd: e.usd, entryIds: [e.id], matchId: key, status: "due", createdAt: this.now() };
+      this.payouts.set(p.id, p);
+      out.push(p);
+    }
+    if (out.length) this.save();
+    return out;
+  }
+
+  /** Tournament finished: queue prize payouts (human units) and settle every seated entry. Idempotent per event. */
+  settleTournament(eventId: string, prizes: { wallet: string; amount: number; place: number; entryIds: string[] }[]) {
+    const key = `mtt:${eventId}`;
+    const existing = [...this.payouts.values()].filter((p) => p.kind === "prize" && p.matchId === key);
+    if (existing.length) return existing;
+    const seated = [...this.entries.values()].filter((e) => e.tableKey === key && e.status === "seated");
+    const currency = seated[0]?.currency ?? "SOL";
+    const out: Payout[] = [];
+    for (const pr of prizes) {
+      if (!pr.wallet || !(pr.amount > 0)) continue;
+      const base = this.toBase(currency, pr.amount);
+      const po: Payout = { id: id("pay"), kind: "prize", wallet: pr.wallet, currency, amount: base.toString(), usd: pr.amount, place: pr.place, matchId: key, entryIds: pr.entryIds, status: "due", createdAt: this.now() };
+      this.payouts.set(po.id, po);
+      out.push(po);
+    }
+    seated.forEach((e) => (e.status = "settled"));
+    this.save();
+    return out;
   }
 
   queue() {

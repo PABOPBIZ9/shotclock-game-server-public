@@ -27,6 +27,15 @@ export interface HttpDeps {
   adminWallets?: string[];
   /** Test hook for on-chain batch verification. */
   fetchTx?: (signature: string) => Promise<Record<string, unknown> | null>;
+  /** Scheduled tournaments (Blastoff Sunday: Launch Day). */
+  mtt?: {
+    list: (who?: { userId?: string; wallet?: string }) => unknown[];
+    get: (id: string, who?: { userId?: string; wallet?: string }) => unknown;
+    register: (eventId: string, who: { userId: string; wallet?: string }, entryId?: string, name?: string) => Promise<unknown>;
+    unregister: (eventId: string, userId: string) => Promise<boolean>;
+    checkPaidIntent: (tableKey: string, tier: string, wallet: string) => void;
+    admin: () => unknown;
+  };
   events?: {
     list: () => unknown[];
     get: (id: string) => unknown;
@@ -36,7 +45,7 @@ export interface HttpDeps {
 }
 
 const MAX_BODY = 16_384;
-export const BUILD = "sc-beta-3";
+export const BUILD = "sc-beta-4";
 
 /** CORS_ORIGINS entries are exact origins or patterns where `*` matches letters, digits and dashes, or "*" for any. */
 export function makeOriginMatcher(origins: string[]) {
@@ -121,6 +130,26 @@ export function makeHandler(d: HttpDeps) {
         return send(200, { ok });
       }
 
+      if (path === "/mtt" || path.startsWith("/mtt/")) {
+        if (!d.mtt) return send(503, { error: "tournaments unavailable" });
+        const token = String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+        const who = token && d.verifyUser ? await d.verifyUser(token).catch(() => null) : null;
+        if (req.method === "GET" && path === "/mtt") return send(200, { events: d.mtt.list(who ?? undefined), now: Date.now() });
+        if (req.method === "POST" && (path === "/mtt/register" || path === "/mtt/unregister")) {
+          if (!who) return send(401, { error: "Log in to register" });
+          const b = await body(req);
+          const eventId = String(b.eventId ?? "");
+          if (path === "/mtt/unregister") return send(200, { ok: await d.mtt.unregister(eventId, who.userId) });
+          return send(200, await d.mtt.register(eventId, who, b.entryId ? String(b.entryId) : undefined, b.name ? String(b.name) : undefined));
+        }
+        const g = path.match(/^\/mtt\/([\w-]+)$/);
+        if (req.method === "GET" && g) {
+          const snap = d.mtt.get(g[1], who ?? undefined);
+          return snap ? send(200, snap) : send(404, { error: "not found" });
+        }
+        return send(404, { error: "not found" });
+      }
+
       if (path === "/paid/config") {
         const due = d.ledger ? d.ledger.queue().filter((p) => p.status === "due").length : 0;
         return send(200, {
@@ -169,6 +198,7 @@ export function makeHandler(d: HttpDeps) {
           await d.ledger.flush();
           return send(200, { payout: p });
         }
+        if (req.method === "GET" && path === "/admin/mtt") return send(200, { events: d.mtt ? d.mtt.admin() : [] });
         if (req.method === "GET" && path === "/admin/export") return send(200, d.ledger.snapshot());
         if (req.method === "POST" && path === "/admin/payouts/batch") {
           const b = await body(req);
@@ -217,6 +247,10 @@ export function makeHandler(d: HttpDeps) {
         const region = d.regionHeader ? String(req.headers[d.regionHeader] ?? "") : undefined;
         if (req.method === "POST" && path === "/paid/intents") {
           const b = await body(req);
+          if (String(b.tableKey ?? "").startsWith("mtt:")) {
+            if (!d.mtt) return send(503, { error: "tournaments unavailable" });
+            d.mtt.checkPaidIntent(String(b.tableKey), String(b.tier), wallet);
+          }
           const r = d.ledger.createIntent({
             wallet, tableKey: String(b.tableKey), size: Number(b.size), tier: String(b.tier),
             currency: b.currency === "SOL" ? "SOL" : "USDC", ageConfirmed: b.ageConfirmed === true, region,

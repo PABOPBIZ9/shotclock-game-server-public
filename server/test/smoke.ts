@@ -87,7 +87,7 @@ async function main() {
   led.payouts.set("pay_3", { id: "pay_3", kind: "prize", wallet: B, currency: "SOL", amount: "9", usd: 0, entryIds: [], status: "due", createdAt: 3 });
   assert.equal((await call(`/admin/payouts/pay_3/paid`, { key: K, tok: "owner", body: { signature: sig } })).status, 400, "mark-paid verifies on-chain (tx lacks this transfer)");
   assert.equal((await call(`/admin/payouts/${rf2.payout.id}/paid`, { key: K, tok: "owner", body: { signature: sig } })).status, 400, "refund amount mismatch rejected");
-  const health = await (await call("/health")).json() as { build: string }; assert.equal(health.build, "sc-beta-3");
+  const health = await (await call("/health")).json() as { build: string }; assert.equal(health.build, "sc-beta-4");
   srv.close();
   console.log("B admin gate + batch ok");
 
