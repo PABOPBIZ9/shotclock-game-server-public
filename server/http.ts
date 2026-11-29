@@ -55,7 +55,7 @@ export interface HttpDeps {
 }
 
 const MAX_BODY = 16_384;
-export const BUILD = "sc-beta-6";
+export const BUILD = "sc-beta-7";
 
 /** CORS_ORIGINS entries are exact origins or patterns where `*` matches letters, digits and dashes, or "*" for any. */
 export function makeOriginMatcher(origins: string[]) {

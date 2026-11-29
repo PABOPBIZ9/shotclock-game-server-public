@@ -138,8 +138,10 @@ export function freerollPoints(place: number, paid: number) {
   return [5000, 3000, 2000][place - 1] ?? 1000;
 }
 
-/** PlayPoints for registering (before the OG/beta multiplier). Mirrors the paid-game tiers of the site earn system. */
+/** PlayPoints for taking part (before the OG/beta multiplier), awarded once round 1 ends and only to players who answered at least one question. Registering alone earns nothing, so sign-ups can't be farmed. */
 export const REG_POINTS: Record<string, number> = { free: 250, mini: 300, micro: 500, low: 1000, mid: 2500, degen: 6000, whale: 20000 };
+/** Shown when a player tries to join a second event that starts at the same moment. Names the event they're already in. */
+export const sameTimeMsg = (other: Tournament) => `You're already registered for ${other.def.name}, which starts at the same time. You can play one tournament per start time.`;
 export const ROUND_POINTS = 250; // each round survived
 export const FINAL_TABLE_POINTS = 1000;
 
@@ -297,7 +299,7 @@ export class MttDirector {
     if (!this.regOpen(t)) throw new Error("Registration is closed for this tournament");
     if (this.registrants(t).length >= t.def.maxPlayers) throw new Error("Tournament is full");
     const other = this.otherEvent(id, undefined, wallet);
-    if (other) throw new Error(`You're already in ${other.def.name}. All Launch Day events run at the same time, so it's one per player.`);
+    if (other) throw new Error(sameTimeMsg(other));
   }
 
   /** Free registration (signed-in users) or linking a confirmed paid entry to a profile. */
@@ -319,7 +321,6 @@ export class MttDirector {
           await this.store?.saveLink(l).catch((err) => this.hooks.log?.(`mtt link save failed ${(err as Error).message}`));
         }
       }
-      void this.hooks.award?.(who.userId, `mtt:reg:${eventId}`, REG_POINTS[t.def.tier] ?? 250, "mtt:register").catch(() => {});
       return this.summary(eventId, who);
     }
     if (!this.regOpen(t)) throw new Error("Registration is closed for this tournament");
@@ -327,11 +328,10 @@ export class MttDirector {
     if (!regs.has(who.userId)) {
       if (regs.size >= t.def.maxPlayers) throw new Error("Tournament is full");
       const other = this.otherEvent(eventId, who.userId, who.wallet);
-      if (other) throw new Error(`You're already in ${other.def.name}. All Launch Day events run at the same time, so it's one per player.`);
+      if (other) throw new Error(sameTimeMsg(other));
       const r: FreeReg = { eventId, userId: who.userId, name, regAt: this.hooks.now() };
       regs.set(who.userId, r);
       await this.store?.saveReg(r).catch((err) => this.hooks.log?.(`mtt reg save failed ${(err as Error).message}`));
-      void this.hooks.award?.(who.userId, `mtt:reg:${eventId}`, REG_POINTS.free, "mtt:register").catch(() => {});
     }
     return this.summary(eventId, who);
   }
@@ -428,6 +428,11 @@ export class MttDirector {
     const r = t.round;
     const rows = r.tables.flatMap((m) => m.players.map((p) => ({ pid: p.id, correct: p.correct, timeMs: p.timeMs })));
     for (const x of rows) { const p = t.parts.get(x.pid)!; p.last = { correct: x.correct, timeMs: x.timeMs }; }
+    if (r.n === 1) {
+      // Participation points: only for players who actually answered in round 1 (same key as the old sign-up award, so nobody is paid twice).
+      const played = new Set(r.tables.flatMap((m) => m.players.filter((p) => (p.answeredQs ?? 0) > 0).map((p) => p.id)));
+      for (const p of t.parts.values()) if (played.has(p.pid)) void this.awardTo(p, `mtt:reg:${t.def.id}`, REG_POINTS[t.def.tier] ?? 250, "mtt:played");
+    }
     if (r.final) {
       const groups = r.tables[0].rankGroups();
       return this.finish(t, groups, now);

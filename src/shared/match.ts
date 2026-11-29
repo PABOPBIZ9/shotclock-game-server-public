@@ -75,6 +75,8 @@ export interface MatchPlayer {
   connected: boolean;
   /** Sum of ms used per question (unanswered or wrong = full timer). */
   timeMs: number;
+  /** Questions this player actually answered (right or wrong). */
+  answeredQs?: number;
 }
 
 export interface AnswerRecord {
@@ -230,7 +232,7 @@ export class Match {
     for (const p of this.active()) {
       const a = this.answers.get(p.id);
       const correct = !!a && a.choice === q.answerIndex;
-      if (a) this.lastChoices.set(p.id, a.choice);
+      if (a) { this.lastChoices.set(p.id, a.choice); p.answeredQs = (p.answeredQs ?? 0) + 1; }
       const gain = scoreAnswer({
         correct,
         msLeft: a ? this.deadline - a.at : 0,

@@ -28,7 +28,12 @@ function mapFor(eventId: string, startAt: number) {
   return map;
 }
 
+/** The old First Freeze / Bomb Pops schedule is retired: Launch Day, Rocket Hour and Nightly Unlimited (server/mtt.ts + series.ts) replace it. Set LEGACY_EVENTS=on to bring it back. */
+export const LEGACY_RETIRED = process.env.LEGACY_EVENTS !== "on";
+const RETIRED_MSG = "First Freeze has been retired. Join Rocket Hour Freeroll or a Launch Day event from the lobby.";
+
 export function eventById(id: string): ScheduledEvent | undefined {
+  if (LEGACY_RETIRED) return undefined;
   return BOMB_POPS_SERIES.find((e) => e.id === id);
 }
 
@@ -61,6 +66,7 @@ export function registerEvent(opts: {
   name: string;
   now?: number;
 }): { ok: true; enrollment: Enrollment; count: number; capacity: number; startAt: number } | { ok: false; error: string } {
+  if (LEGACY_RETIRED) return { ok: false, error: RETIRED_MSG };
   const ev = eventById(opts.eventId);
   if (!ev) return { ok: false, error: "Unknown event" };
   if (ev.stake && ev.stake !== "free") {
@@ -122,5 +128,6 @@ export function eventSnapshot(eventId: string, now = Date.now()) {
 }
 
 export function allBombPopsSnapshots(now = Date.now()) {
+  if (LEGACY_RETIRED) return [];
   return BOMB_POPS_SERIES.map((e) => eventSnapshot(e.id, now)!);
 }

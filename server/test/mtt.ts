@@ -94,7 +94,7 @@ async function main() {
     await assert.rejects(() => r.d.register("launch-micro", { userId: "user1", name: "x" }), /Pay the buy-in/);
     // cross-event: user0 already in the freeroll can't take a paid seat via its linked wallet later (checked on paid path below)
     assert.equal(r.d.summary("launch-free").registered, 23);
-    assert.equal(r.awards.filter((a) => a.key === "mtt:reg:launch-free").length, 23);
+    assert.equal(r.awards.filter((a) => a.key === "mtt:reg:launch-free").length, 0); // registering alone earns nothing
     now = T0 - 1000; r.d.tick();
     assert.equal(r.d.get("launch-free")!.phase, "scheduled");
     await assert.rejects(() => (now = T0 + 1, r.d.tick(), r.d.register("launch-free", { userId: "late", name: "late" })), /closed/);
@@ -102,6 +102,7 @@ async function main() {
     assert.equal(r.d.get("launch-free")!.round.tables.length, 3);
     const t = run(r, "launch-free", skill);
     assert.equal(t.phase, "finished");
+    { const n = r.awards.filter((a) => a.key === "mtt:reg:launch-free").length; assert.ok(n > 0 && n <= 20, `participation points only for players who answered (${n})`); }
     const rounds = t.rounds.map((x) => x.field);
     assert.deepEqual(rounds, [23, 8]);
     const places = [...t.parts.values()].map((p) => p.place!).sort((a, b) => a - b);
