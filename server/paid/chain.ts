@@ -23,18 +23,38 @@ export interface ChainVerifier {
 
 type Json = Record<string, unknown>;
 
-export class RpcChainVerifier implements ChainVerifier {
-  constructor(private rpcUrl: string, private fetchImpl: typeof fetch = fetch) {}
+/**
+ * JSON-RPC with failover. The public api.mainnet-beta.solana.com answers 403 to many hosts and browsers, so callers
+ * pass an ordered list; the first endpoint that returns a JSON-RPC result (including a null result) wins.
+ */
+export async function rpcWithFailover(urls: string | string[], method: string, params: unknown[], fetchImpl: typeof fetch = fetch): Promise<unknown> {
+  const list = (Array.isArray(urls) ? urls : [urls]).filter(Boolean);
+  if (!list.length) throw new Error("no RPC endpoint configured");
+  let last: Error = new Error("RPC unavailable");
+  for (const url of list) {
+    try {
+      const r = await fetchImpl(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const j = (await r.json()) as { result?: unknown; error?: { message?: string } };
+      if (j.error) throw new Error(String(j.error.message ?? "rpc error"));
+      if (j.result === undefined) throw new Error(`rpc ${r.status} without result`);
+      return j.result;
+    } catch (e) {
+      last = e instanceof Error ? e : new Error(String(e));
+    }
+  }
+  throw last;
+}
 
-  private async rpc(method: string, params: unknown[]) {
-    const r = await this.fetchImpl(this.rpcUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    const j = (await r.json()) as { result?: unknown; error?: { message: string } };
-    if (j.error) throw new Error(j.error.message);
-    return j.result;
+export class RpcChainVerifier implements ChainVerifier {
+  constructor(private rpcUrl: string | string[], private fetchImpl: typeof fetch = fetch) {}
+
+  private rpc(method: string, params: unknown[]) {
+    return rpcWithFailover(this.rpcUrl, method, params, this.fetchImpl);
   }
 
   async findSignature(reference: string) {
@@ -86,14 +106,9 @@ export function checkParsedTransaction(tx: Json | null, exp: PaymentExpectation)
 export interface BatchTransfer { to: string; lamports: bigint }
 
 /** Fetch a finalized transaction (jsonParsed) — used to verify owner-signed batch payouts. */
-export async function fetchParsedTransaction(rpcUrl: string, signature: string, fetchImpl: typeof fetch = fetch): Promise<Json | null> {
-  const r = await fetchImpl(rpcUrl, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getTransaction", params: [signature, { commitment: "confirmed", encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }] }),
-  });
-  const j = (await r.json()) as { result?: Json | null; error?: { message: string } };
-  if (j.error) throw new Error(j.error.message);
-  return j.result ?? null;
+export async function fetchParsedTransaction(rpcUrl: string | string[], signature: string, fetchImpl: typeof fetch = fetch): Promise<Json | null> {
+  const r = await rpcWithFailover(rpcUrl, "getTransaction", [signature, { commitment: "confirmed", encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }], fetchImpl);
+  return (r as Json | null) ?? null;
 }
 
 /**

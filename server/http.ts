@@ -156,7 +156,7 @@ export function makeHandler(d: HttpDeps) {
           if (items.some((p) => !p)) return send(404, { error: "Unknown payout" });
           if (items.some((p) => p!.currency !== "SOL")) return send(400, { error: "Batch signing supports SOL payouts only" });
           const due = items.filter((p) => p!.status === "due");
-          const tx = await (d.fetchTx ?? ((s: string) => fetchParsedTransaction(d.cfg.rpcUrl, s)))(sig);
+          const tx = await (d.fetchTx ?? ((s: string) => fetchParsedTransaction(d.cfg.rpcUrls ?? d.cfg.rpcUrl, s)))(sig);
           const r = checkBatchTransfers(tx, who.wallet, due.map((p) => ({ to: p!.wallet, lamports: BigInt(p!.amount) })));
           if (!r.ok) return send(r.retryable ? 409 : 400, { error: r.reason, retryable: !!r.retryable });
           const done = d.ledger.markBatchPaid(due.map((p) => p!.id), sig);

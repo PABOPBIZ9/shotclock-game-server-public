@@ -11,6 +11,8 @@ export interface PaidConfig {
   disabledReason?: string;
   cluster: Cluster;
   rpcUrl: string;
+  /** Ordered failover list (rpcUrl first). */
+  rpcUrls: string[];
   treasury: string;
   usdcMint: string;
   solUsdRate: number; // optional legacy FX; SOL buy-ins are fixed entrySol (not rate-quoted)
@@ -37,6 +39,14 @@ const RPC: Record<Cluster, string> = {
   testnet: "https://api.testnet.solana.com",
 };
 
+/** Browser-safe, keyless fallbacks. The public mainnet RPC is last because it answers 403 to many hosts. */
+const MAINNET_FALLBACKS = [
+  "https://solana-rpc.publicnode.com",
+  "https://solana-mainnet.gateway.tatum.io",
+  "https://solana.leorpc.com/?api_key=FREE",
+  "https://api.mainnet-beta.solana.com",
+];
+
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 export const isAddress = (s: string) => BASE58.test(s);
 const list = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -44,10 +54,12 @@ const list = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Bo
 export function loadPaidConfig(env: Record<string, string | undefined> = process.env): PaidConfig {
   const raw = (env.SOLANA_CLUSTER ?? "devnet").trim() as Cluster;
   const cluster: Cluster = raw in RPC ? raw : "devnet";
+  const rpcUrls = [env.SOLANA_RPC_URL?.trim(), ...(cluster === "mainnet-beta" ? MAINNET_FALLBACKS : [RPC[cluster]])].filter((u, i, a): u is string => !!u && a.indexOf(u) === i);
   const cfg: PaidConfig = {
     enabled: (env.PAID_ENTRY_ENABLED ?? "").toLowerCase() === "true",
     cluster,
-    rpcUrl: env.SOLANA_RPC_URL || RPC[cluster],
+    rpcUrl: rpcUrls[0],
+    rpcUrls,
     treasury: (env.TREASURY_ADDRESS ?? "").trim(),
     usdcMint: env.USDC_MINT || USDC_MINTS[cluster],
     solUsdRate: Number(env.SOL_USD_RATE) || 0,

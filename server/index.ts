@@ -17,7 +17,7 @@ const ORIGINS = (process.env.CORS_ORIGINS ?? "*").split(",").map((s) => s.trim()
 const originOk = makeOriginMatcher(ORIGINS);
 
 const cfg = loadPaidConfig();
-const ledger = cfg.enabled ? new PaidLedger(cfg, new RpcChainVerifier(cfg.rpcUrl), Date.now, process.env.LEDGER_FILE) : undefined;
+const ledger = cfg.enabled ? new PaidLedger(cfg, new RpcChainVerifier(cfg.rpcUrls), Date.now, process.env.LEDGER_FILE) : undefined;
 const verifyWallet = cfg.enabled ? dynamicWalletVerifier(cfg.dynamicEnvironmentId) : undefined;
 console.log(cfg.enabled ? `Paid entry ENABLED on ${cfg.cluster}` : `Paid entry disabled (${cfg.disabledReason})`);
 const envId = cfg.dynamicEnvironmentId || process.env.DYNAMIC_ENVIRONMENT_ID || "";

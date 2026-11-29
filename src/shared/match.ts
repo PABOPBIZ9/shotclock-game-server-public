@@ -13,7 +13,7 @@ export type Speed = "classic" | "slow" | "regular" | "turbo" | "hyper";
 export const SPEEDS: Record<Speed, { label: string; seconds: number; blurb: string }> = {
   classic: { label: "Classic", seconds: 45, blurb: "Beginner pace. Read, think, answer." },
   slow: { label: "Slow", seconds: 30, blurb: "Relaxed clock while you learn the deck." },
-  regular: { label: "Regular", seconds: 20, blurb: "Default beta speed." },
+  regular: { label: "Regular", seconds: 18, blurb: "Default beta speed." },
   turbo: { label: "Turbo", seconds: 12, blurb: "For players who know the deck." },
   hyper: { label: "Hyper", seconds: 7, blurb: "Pure reflex. Experts only." },
 };

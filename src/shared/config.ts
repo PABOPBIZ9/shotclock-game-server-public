@@ -28,14 +28,14 @@ export const RESTRICTED_STATES: readonly string[] = (env("BLOCKED_REGIONS") ?? "
   ? (env("BLOCKED_REGIONS") as string).split(",").map((s) => s.trim().toUpperCase()).filter(Boolean)
   : [...DEFAULT_BLOCKED_REGIONS];
 
-export type TierId = "free" | "micro" | "low" | "mid" | "degen" | "whale";
+export type TierId = "free" | "mini" | "micro" | "low" | "mid" | "degen" | "whale";
 
 export interface EntryTier {
   id: TierId;
   label: string;
   /**
    * Exact SOL buy-in (nominal). Paid SOL path uses this — never FX-quoted.
-   * Aligns with STAKES: Micro 0.035 / Low 0.088 / Mid 0.35 / Degen 0.88 / Whale 3.50.
+   * Aligns with STAKES: Mini 0.0135 (beta test tier) / Micro 0.035 / Low 0.088 / Mid 0.35 / Degen 0.88 / Whale 3.50.
    */
   entrySol: number;
   /** USDC path only (6-decimal USD). Unused when currency=SOL. */
@@ -53,6 +53,7 @@ export function solToLamports(sol: number): bigint {
   // Known exact stakes first
   const known: Record<string, bigint> = {
     "0": 0n,
+    "0.0135": 13_500_000n,
     "0.035": 35_000_000n,
     "0.088": 88_000_000n,
     "0.35": 350_000_000n,
@@ -69,6 +70,7 @@ export function solToLamports(sol: number): bigint {
 
 export const ENTRY_TIERS: readonly EntryTier[] = [
   { id: "free", label: "Freeroll", entrySol: 0, entryUsdc: 0, entry: 0, paid: false, pointsReward: 250, color: "jade" },
+  { id: "mini", label: "Mini", entrySol: 0.0135, entryUsdc: 0, entry: 0.0135, paid: true, pointsReward: 300, color: "mint" },
   { id: "micro", label: "Micro", entrySol: 0.035, entryUsdc: 0, entry: 0.035, paid: true, pointsReward: 400, color: "sky" },
   { id: "low", label: "Low", entrySol: 0.088, entryUsdc: 0, entry: 0.088, paid: true, pointsReward: 550, color: "violet" },
   { id: "mid", label: "Mid", entrySol: 0.35, entryUsdc: 0, entry: 0.35, paid: true, pointsReward: 700, color: "gold" },
