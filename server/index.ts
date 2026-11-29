@@ -20,7 +20,7 @@ import { neon } from "@neondatabase/serverless";
 
 const PORT = Number(process.env.PORT) || 4000;
 // Default: only the SHOTCLOCK sites (and Vercel previews / local dev). Set CORS_ORIGINS to override ("*" = any).
-const DEFAULT_ORIGINS = "https://shotclock.fun,https://www.shotclock.fun,https://shotclock.buzz,https://www.shotclock.buzz,https://shotclock-fun-v0-03*.vercel.app,http://localhost:*";
+const DEFAULT_ORIGINS = "https://shotclock.fun,https://www.shotclock.fun,https://shotclock.buzz,https://www.shotclock.buzz,https://shotclock.rip,https://www.shotclock.rip,https://shotclock-fun-v0-03*.vercel.app,http://localhost:*";
 const ORIGINS = (process.env.CORS_ORIGINS || DEFAULT_ORIGINS).split(",").map((s) => s.trim()).filter(Boolean);
 const originOk = makeOriginMatcher(ORIGINS);
 
