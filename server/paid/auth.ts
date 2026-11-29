@@ -5,16 +5,29 @@
  */
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
-export type WalletVerifier = (token: string) => Promise<string>;
+/** Returns a verified Solana wallet on the login: `preferred` when it is one of the user's verified wallets (Dynamic multi-wallet), else the first. */
+export type WalletVerifier = (token: string, preferred?: string) => Promise<string>;
+
+/** Shared JWT checks: RS256 only, signature from this environment's JWKS, not expired (jose checks exp/nbf), environment id, login complete. */
+export async function verifyDynamicJwt(token: string, jwks: ReturnType<typeof createRemoteJWKSet>, environmentId: string) {
+  if (!token) throw new Error("Sign in first");
+  const { payload } = await jwtVerify(token, jwks, { algorithms: ["RS256"], clockTolerance: 30 });
+  if (payload.environment_id && payload.environment_id !== environmentId) throw new Error("Wrong environment");
+  if (payload.iss && !String(payload.iss).includes(environmentId)) throw new Error("Wrong issuer");
+  if (payload.scope && String(payload.scope).includes("requiresAdditionalAuth")) throw new Error("Login not complete");
+  if (!payload.sub) throw new Error("No user");
+  if (!payload.exp) throw new Error("Token has no expiry");
+  return payload;
+}
 
 export function dynamicWalletVerifier(environmentId: string): WalletVerifier {
   const jwks = createRemoteJWKSet(new URL(`https://app.dynamic.xyz/api/v0/sdk/${environmentId}/.well-known/jwks`));
-  return async (token: string) => {
-    const { payload } = await jwtVerify(token, jwks);
+  return async (token: string, preferred?: string) => {
+    const payload = await verifyDynamicJwt(token, jwks, environmentId);
     const creds = (payload.verified_credentials ?? []) as { address?: string; chain?: string; format?: string }[];
-    const sol = creds.find((c) => c.format === "blockchain" && (c.chain ?? "").toLowerCase() === "solana" && c.address);
-    if (!sol?.address) throw new Error("No verified Solana wallet on this login");
-    return sol.address;
+    const sols = creds.filter((c) => c.format === "blockchain" && (c.chain ?? "").toLowerCase().startsWith("sol") && c.address).map((c) => String(c.address));
+    if (!sols.length) throw new Error("No verified Solana wallet on this login");
+    return preferred && sols.includes(preferred) ? preferred : sols[0];
   };
 }
 
@@ -25,10 +38,7 @@ export type UserVerifier = (token: string) => Promise<DynamicUser>;
 export function dynamicUserVerifier(environmentId: string): UserVerifier {
   const jwks = createRemoteJWKSet(new URL(`https://app.dynamicauth.com/api/v0/sdk/${environmentId}/.well-known/jwks`));
   return async (token: string) => {
-    const { payload } = await jwtVerify(token, jwks, { algorithms: ["RS256"] });
-    if (payload.environment_id && payload.environment_id !== environmentId) throw new Error("Wrong environment");
-    if (payload.scope && String(payload.scope).includes("requiresAdditionalAuth")) throw new Error("Login not complete");
-    if (!payload.sub) throw new Error("No user");
+    const payload = await verifyDynamicJwt(token, jwks, environmentId);
     const creds = (payload.verified_credentials ?? []) as { address?: string; chain?: string; format?: string }[];
     const sol = creds.find((c) => c.format === "blockchain" && (c.chain ?? "").toLowerCase().startsWith("sol") && c.address);
     return { userId: String(payload.sub), wallet: sol?.address };

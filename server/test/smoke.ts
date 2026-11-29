@@ -4,7 +4,10 @@ import { createServer } from "node:http";
 import { neon } from "@neondatabase/serverless";
 import { checkBatchTransfers, checkParsedTransaction } from "../paid/chain";
 import { WALLETS, isSolanaPubkey, walletsAreValid } from "../../src/shared/wallets";
-import { makeHandler } from "../http";
+import { makeHandler, checkGeoToken, rateLimited } from "../http";
+import { createHmac } from "node:crypto";
+import { loadPaidConfig } from "../paid/config";
+import { Lobby } from "../game";
 import { PaidLedger } from "../paid/ledger";
 import { recordMatch, ensureSc3Schema } from "../sc3";
 
@@ -43,6 +46,37 @@ console.log("A batch verify ok");
   assert.equal(fee, 3_888_500n); assert.equal(buyin + fee, total);
 }
 console.log("A2 split + legacy verify ok");
+// A3. intent hardening: table key must match tier + size; one entry = one seat; geo token; rate limit
+{
+  const pc = loadPaidConfig({ PAID_ENTRY_ENABLED: "true", MAINNET_ACK: "true", SOLANA_CLUSTER: "mainnet-beta", ADMIN_KEY: "k".repeat(30), DYNAMIC_ENVIRONMENT_ID: "e", MAX_TIER: "whale", PAID_CURRENCIES: "SOL" } as never);
+  assert.equal(pc.enabled, true, String(pc.disabledReason));
+  const W = WALLETS.fees.solana;
+  const L2 = new PaidLedger(pc, { verify: async () => ({ ok: false, reason: "x" }), findSignature: async () => null } as never);
+  const base = { wallet: W, currency: "SOL" as const, ageConfirmed: true };
+  assert.throws(() => L2.createIntent({ ...base, tier: "mini", size: 2, tableKey: "headsup:regular:bomb-pops:2:whale" }), /match the buy-in/);
+  assert.throws(() => L2.createIntent({ ...base, tier: "mini", size: 6, tableKey: "headsup:regular:bomb-pops:6:mini" }), /size/);
+  assert.throws(() => L2.createIntent({ ...base, tier: "mini", size: 2, tableKey: "sng:turbo:bomb-pops:6:mini" }), /size mismatch/);
+  assert.throws(() => L2.createIntent({ ...base, tier: "mini", size: 2, tableKey: "headsup:regular:other:2:mini" }), /match/);
+  const ok = L2.createIntent({ ...base, tier: "mini", size: 2, tableKey: "headsup:regular:bomb-pops:2:mini" });
+  assert.equal(ok.entry.amount, "13500000"); assert.equal(ok.entry.feeAmount, "1499850");
+  // double-claim: same paid entry under two player ids
+  ok.entry.status = "paid";
+  const lob = new Lobby({ now: () => 1, emitMatch: () => {}, emitQueue: () => {}, onFinished: () => {} } as never, L2, true);
+  const rq = { format: "headsup", speed: "regular", deckId: "bomb-pops", size: 2, tier: "mini" } as never;
+  lob.join({ id: "p1", name: "a", avatar: "x", wallet: W, entryId: ok.entry.id }, rq);
+  assert.throws(() => lob.join({ id: "p2", name: "b", avatar: "x", wallet: W, entryId: ok.entry.id }, rq), /already seated/);
+  // geo token
+  const sec = "s".repeat(32), mk = (o: object) => { const b = Buffer.from(JSON.stringify(o)).toString("base64url"); return b + "." + createHmac("sha256", sec).update(b).digest("base64url"); };
+  assert.equal(checkGeoToken(mk({ c: "US", r: "AZ", x: false, exp: Date.now() + 6e5 }), sec).ok, true);
+  assert.equal(checkGeoToken(mk({ c: "US", r: "TN", x: true, exp: Date.now() + 6e5 }), sec).ok, false);
+  assert.equal(checkGeoToken(mk({ c: "US", r: "AZ", x: false, exp: Date.now() - 1 }), sec).ok, false);
+  assert.equal(checkGeoToken(mk({ c: "US", r: "AZ", x: false, exp: Date.now() + 6e5 }).replace(/.$/, "A"), sec).ok, false);
+  assert.equal(checkGeoToken("", sec).ok, false);
+  let limited = false; for (let i = 0; i < 31; i++) limited = rateLimited("1.2.3.4", "t", 30, 60_000, 5);
+  assert.equal(limited, true); assert.equal(rateLimited("1.2.3.4", "t", 30, 60_000, 70_000), false);
+}
+console.log("A3 intent hardening ok");
+
 
 
 async function main() {

@@ -1,6 +1,6 @@
 /** HTTP routes: health, public paid config, entry intents/confirm, admin payout queue. */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { ENTRY_TIERS, payoutTable } from "../src/shared/config";
 import { SNG_SIZES } from "../src/shared/match";
 import { publicPaidConfig, type PaidConfig } from "./paid/config";
@@ -66,6 +66,36 @@ async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
   }
   if (!chunks.length) return {};
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+/** Fixed-window rate limit per client IP and bucket. */
+const hits = new Map<string, { n: number; at: number }>();
+export function rateLimited(ip: string, bucket: string, max: number, windowMs = 60_000, now = Date.now()) {
+  const k = bucket + "|" + ip;
+  const h = hits.get(k);
+  if (!h || now - h.at > windowMs) { hits.set(k, { n: 1, at: now }); if (hits.size > 50_000) hits.clear(); return false; }
+  h.n++;
+  return h.n > max;
+}
+function clientIp(req: IncomingMessage) {
+  const xff = String(req.headers["x-forwarded-for"] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  return String(req.headers["x-real-ip"] ?? "") || xff[xff.length - 1] || req.socket.remoteAddress || "?";
+}
+
+/**
+ * Optional server-side geo check. When GEO_SECRET is set (same value on Vercel and here), /api/eligibility on the site returns
+ * geoToken = base64url(JSON {c, r, x: restricted, exp}) + "." + HMAC-SHA256, and paid intents require a valid, unexpired, unrestricted token.
+ */
+export function checkGeoToken(token: string, secret: string, now = Date.now()): { ok: true; region: string } | { ok: false; reason: string } {
+  const [b, mac] = String(token || "").split(".");
+  if (!b || !mac) return { ok: false, reason: "Location check missing. Reload the page." };
+  const want = createHmac("sha256", secret).update(b).digest("base64url");
+  if (want.length !== mac.length || !timingSafeEqual(Buffer.from(want), Buffer.from(mac))) return { ok: false, reason: "Location check invalid" };
+  let g: { c?: string; r?: string; x?: boolean; exp?: number };
+  try { g = JSON.parse(Buffer.from(b, "base64url").toString("utf8")); } catch { return { ok: false, reason: "Location check invalid" }; }
+  if (!g.exp || g.exp < now) return { ok: false, reason: "Location check expired. Reload the page." };
+  if (g.x) return { ok: false, reason: "Paid tables aren't available in your region." };
+  return { ok: true, region: String(g.r ?? "") };
 }
 
 function adminOk(req: IncomingMessage, key: string) {
@@ -162,6 +192,10 @@ export function makeHandler(d: HttpDeps) {
         });
       }
 
+      if ((path.startsWith("/admin/") || path.startsWith("/paid/intents")) && rateLimited(clientIp(req), path.startsWith("/admin/") ? "admin" : "paid", path.startsWith("/admin/") ? 60 : 30)) {
+        return send(429, { error: "Too many requests. Wait a minute and try again." });
+      }
+
       if (path.startsWith("/admin/")) {
         // Two factors: the server admin key AND a Dynamic login whose Solana wallet is an admin wallet.
         if (!adminOk(req, d.cfg.adminKey)) return send(401, { error: "unauthorized" });
@@ -242,11 +276,19 @@ export function makeHandler(d: HttpDeps) {
       if (path.startsWith("/paid/")) {
         if (!d.cfg.enabled || !d.ledger || !d.verifyWallet) return send(403, { error: "Paid entry is not available yet." });
         const token = String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
-        const wallet = await d.verifyWallet(token);
+        const b = req.method === "POST" ? await body(req) : {};
+        const m0 = path.match(/^\/paid\/intents\/([\w-]+)\/confirm$/);
+        // Multi-wallet logins: use the wallet the browser is paying from when it is one of the login's verified wallets.
+        const preferred = m0 ? d.ledger.entries.get(m0[1])?.wallet : (typeof b.wallet === "string" ? b.wallet : undefined);
+        const wallet = await d.verifyWallet(token, preferred);
         // Only pass region when REGION_HEADER is configured; omit otherwise (UI geo-gates display).
         const region = d.regionHeader ? String(req.headers[d.regionHeader] ?? "") : undefined;
         if (req.method === "POST" && path === "/paid/intents") {
-          const b = await body(req);
+          const geoSecret = (process.env.GEO_SECRET ?? "").trim();
+          if (geoSecret) {
+            const g = checkGeoToken(String(b.geoToken ?? ""), geoSecret);
+            if (!g.ok) return send(403, { error: g.reason });
+          }
           if (String(b.tableKey ?? "").startsWith("mtt:")) {
             if (!d.mtt) return send(503, { error: "tournaments unavailable" });
             d.mtt.checkPaidIntent(String(b.tableKey), String(b.tier), wallet);
@@ -261,7 +303,6 @@ export function makeHandler(d: HttpDeps) {
         if (req.method === "POST" && m) {
           const e = d.ledger.entries.get(m[1]);
           if (!e || e.wallet !== wallet) return send(404, { error: "not found" });
-          const b = await body(req);
           return send(200, { entry: await d.ledger.confirm(m[1], b.signature ? String(b.signature) : undefined) });
         }
         return send(404, { error: "not found" });

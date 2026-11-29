@@ -7,6 +7,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { ENTRY_TIERS, paidEntryEligibility, payoutTable, prizePool, splitPrizes, solToLamports, tierById } from "../../src/shared/config";
+import { SNG_SIZES } from "../../src/shared/match";
 import type { ChainVerifier } from "./chain";
 import { isAddress, type PaidConfig } from "./config";
 
@@ -141,6 +142,16 @@ export class PaidLedger {
     if (!isAddress(input.wallet)) throw new Error("Invalid wallet");
     const tier = tierById(input.tier);
     if (!tier || !tier.paid) throw new Error("Unknown paid tier");
+    // The seat this entry buys is fixed by the table key: it must name the SAME tier (price) and a real table size.
+    // Without this a Mini payment could claim a seat at a Whale table.
+    // Scheduled tournaments use "mtt:<eventId>" (the tournament's tier is checked by Mtt.checkPaidIntent before this).
+    if (!/^mtt:[\w-]{1,64}$/.test(String(input.tableKey))) {
+      const tk = /^(headsup|sng):(regular|turbo):bomb-pops:(\d{1,3}):([a-z]+)$/.exec(String(input.tableKey));
+      if (!tk || tk[4] !== tier.id) throw new Error("Table does not match the buy-in level");
+      const size = Number(tk[3]);
+      if (tk[1] === "headsup" ? size !== 2 : !(SNG_SIZES as readonly number[]).includes(size)) throw new Error("Unsupported table size");
+      if (Number(input.size) !== size) throw new Error("Table size mismatch");
+    }
     const maxIdx = ENTRY_TIERS.findIndex((t) => t.id === this.cfg.maxTier);
     if (ENTRY_TIERS.indexOf(tier) > maxIdx) throw new Error("Buy-in level not available");
     if (!this.cfg.currencies.includes(input.currency)) throw new Error("Currency not available");

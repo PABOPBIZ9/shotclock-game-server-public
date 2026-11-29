@@ -1,5 +1,6 @@
 import "./webcrypto";
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import { Server } from "socket.io";
 import { Lobby } from "./game";
 import { AVATARS } from "../src/shared/match";
@@ -14,7 +15,9 @@ import { makeHandler, makeOriginMatcher } from "./http";
 import { allBombPopsSnapshots, eventSnapshot, registerEvent, unregisterEvent } from "./events";
 
 const PORT = Number(process.env.PORT) || 4000;
-const ORIGINS = (process.env.CORS_ORIGINS ?? "*").split(",").map((s) => s.trim()).filter(Boolean);
+// Default: only the SHOTCLOCK sites (and Vercel previews / local dev). Set CORS_ORIGINS to override ("*" = any).
+const DEFAULT_ORIGINS = "https://shotclock.fun,https://www.shotclock.fun,https://shotclock.buzz,https://www.shotclock.buzz,https://shotclock-fun-v0-03*.vercel.app,http://localhost:*";
+const ORIGINS = (process.env.CORS_ORIGINS || DEFAULT_ORIGINS).split(",").map((s) => s.trim()).filter(Boolean);
 const originOk = makeOriginMatcher(ORIGINS);
 
 const cfg = loadPaidConfig();
@@ -27,6 +30,8 @@ const verifyUser = envId ? dynamicUserVerifier(envId) : undefined;
 const adminWallets = (process.env.ADMIN_WALLETS || [cfg.treasury, ...cfg.legacyTreasuries].join(",")).split(",").map((s) => s.trim()).filter(Boolean);
 /** playerId -> verified Dynamic user id (set on hello with a valid login token). */
 const users = new Map<string, string>();
+/** playerId -> the verified Dynamic user that first claimed it. Stops anyone from taking over another player's seat/match by sending their id. */
+const owners = new Map<string, string>();
 let probe: { at: number; v: Record<string, unknown> } = { at: 0, v: {} };
 
 const lobby: Lobby = new Lobby(
@@ -127,22 +132,33 @@ io.on("connection", (socket) => {
   /** Tournament presence/watch/answer; identities come only from the verified login. */
   const mttSock = bindMttSocket(socket, mtt, presence);
 
-  socket.on("hello", async (p: { name?: string; avatar?: string; walletToken?: string; authToken?: string; playerId?: string }, ack?: (r: unknown) => void) => {
+  socket.on("hello", async (p: { name?: string; avatar?: string; walletToken?: string; authToken?: string; playerId?: string; wallet?: string }, ack?: (r: unknown) => void) => {
     const name = clean(p?.name, 18) || `Guest${Math.floor(Math.random() * 9000 + 1000)}`;
     const avatar = AVATARS.includes(String(p?.avatar)) ? String(p?.avatar) : AVATARS[0];
     let wallet: string | undefined;
     if (p?.walletToken && verifyWallet) {
-      try { wallet = await verifyWallet(p.walletToken); } catch { /* free play still works */ }
+      try { wallet = await verifyWallet(p.walletToken, typeof p.wallet === "string" ? p.wallet : undefined); } catch { /* free play still works */ }
     }
     const requested = cleanId(p?.playerId);
     // Prefer client auth id; fall back to socket id only for anonymous guests.
-    const playerId = requested.length >= 2 ? requested : socket.id;
+    let playerId = requested.length >= 2 ? requested : socket.id;
     let signedIn = false;
     const tok = p?.authToken || p?.walletToken;
     let mttWho: { userId?: string; wallet?: string } = {};
-    if (tok && verifyUser) {
-      try { const u = await verifyUser(tok); users.set(playerId, u.userId); signedIn = true; mttWho = { userId: u.userId, wallet: u.wallet ?? wallet }; } catch { users.delete(playerId); }
-    } else users.delete(playerId);
+    const u = tok && verifyUser ? await verifyUser(tok).catch(() => null) : null;
+    if (u) {
+      // A verified user keeps their id unless another verified user already owns it; then they get an id derived from their own account.
+      const o = owners.get(playerId);
+      if (o && o !== u.userId) playerId = "u" + createHash("sha256").update(u.userId).digest("hex").slice(0, 20);
+      owners.set(playerId, u.userId);
+      users.set(playerId, u.userId);
+      signedIn = true;
+      mttWho = { userId: u.userId, wallet: u.wallet ?? wallet };
+    } else {
+      // Guests can never use an id owned by a signed-in player.
+      if (owners.has(playerId)) playerId = socket.id;
+      users.delete(playerId);
+    }
     mttSock.setWho(mttWho);
     seat = { id: playerId, name, avatar, wallet };
     socket.join(playerId);

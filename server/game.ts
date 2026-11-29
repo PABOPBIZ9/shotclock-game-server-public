@@ -77,9 +77,11 @@ export class Lobby {
     const key = Lobby.key(req);
     if (req.tier !== "free") {
       const e = seat.entryId ? this.ledger!.entries.get(seat.entryId) : undefined;
-      if (!e || e.status !== "paid" || e.tableKey !== key || !seat.wallet || e.wallet !== seat.wallet) {
+      if (!e || e.status !== "paid" || e.tableKey !== key || e.tier !== req.tier || !seat.wallet || e.wallet !== seat.wallet) {
         throw new Error("A confirmed paid entry for this table is required");
       }
+      // One paid entry buys one seat: refuse the same entry under a second player id (double-claim).
+      for (const oq of this.queues.values()) if (oq.seats.some((s) => s.entryId === seat.entryId && s.id !== seat.id)) throw new Error("This entry is already seated");
       this.wallets.set(seat.id, seat.wallet);
     }
     let q = this.queues.get(key);
