@@ -5,6 +5,9 @@ import { Lobby } from "../game";
 import { PaidLedger } from "../paid/ledger";
 import { GameBook, verifyFair } from "../paid/games";
 import { makeHandler } from "../http";
+import { verifyActionProof } from "../paid/desk";
+import { base58 } from "../paid/ledger";
+import { generateKeyPairSync, sign as edSign, createHash } from "node:crypto";
 
 delete process.env.DATABASE_URL;
 const OWN = "BrahgFKMrocmehEkBKxwyquswo1buho5cS6HEoN4G6ga", FEE = "BCmqf849VMD7PX8ije9fMg5vAkihvuuQ7m5ftJbs7G1c";
@@ -86,6 +89,17 @@ async function main() {
   const pd = await call(`/admin/players/detail?wallet=${A}`); assert.equal(pd.s, 200); assert.equal(pd.j.games.length, 1); assert.equal(pd.j.games[0].won, "40200000");
   srv.close();
   console.log("B desk endpoints ok");
+  // wallet-signed action proof
+  const kp = generateKeyPairSync("ed25519");
+  const pub = base58(Buffer.from(kp.publicKey.export({ format: "jwk" }).x!, "base64url"));
+  const body = JSON.stringify({ note: "hi" });
+  const msg = `SHOTCLOCK desk\naction:POST /admin/games/x/note\nbody:${createHash("sha256").update(body).digest("hex")}\nts:${Date.now()}`;
+  const sig = base58(edSign(null, Buffer.from(msg), kp.privateKey));
+  assert.equal(verifyActionProof(pub, "POST", "/admin/games/x/note", body, Buffer.from(msg).toString("base64"), sig).signed, true, "valid proof");
+  assert.equal(verifyActionProof(pub, "POST", "/admin/games/y/note", body, Buffer.from(msg).toString("base64"), sig).signed, false, "path bound");
+  assert.equal(verifyActionProof(pub, "POST", "/admin/games/x/note", "{}", Buffer.from(msg).toString("base64"), sig).signed, false, "body bound");
+  assert.equal(verifyActionProof(B, "POST", "/admin/games/x/note", body, Buffer.from(msg).toString("base64"), sig).signed, false, "wallet bound");
+  console.log("C action proof ok");
   console.log("ALL OK");
 }
 main().catch((e) => { console.error(e); process.exit(1); });

@@ -8,13 +8,16 @@ import type { PaidConfig } from "./config";
 import type { GameBook, Game } from "./games";
 import { checkBatchTransfers } from "./chain";
 import { emailConfig, lookupProfiles, summarize, treasuryBalance } from "./admin";
-import { isSolanaPubkey } from "../../src/shared/wallets";
+import { isSolanaPubkey, base58Decode } from "../../src/shared/wallets";
+import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 
 export type Bucket = "ongoing" | "awaiting" | "refund" | "recent" | "past";
 export interface DeskCtx {
   cfg: PaidConfig; ledger: PaidLedger; games: GameBook; who: { wallet: string; userId?: string };
   fetchTx: (sig: string) => Promise<Record<string, unknown> | null>;
   now?: () => number;
+  /** Wallet-signed proof of this request (see verifyActionProof); recorded in the audit log. */
+  proof?: { signed: boolean; sig?: string; reason?: string };
   /** Test hook: profile/points lookups (default: Neon). */
   profiles?: typeof lookupProfiles;
 }
@@ -61,7 +64,7 @@ export async function handleDesk(method: string, path: string, url: URL, b: Reco
   const now = (c.now ?? Date.now)();
   const { ledger, games, cfg, who } = c;
   const profiles = c.profiles ?? lookupProfiles;
-  const audit = (action: string, target: string, detail?: Record<string, unknown>) => games.log({ admin: who.wallet, action, target, detail });
+  const audit = (action: string, target: string, detail?: Record<string, unknown>) => games.log({ admin: who.wallet, action, target, detail: { ...detail, proof: c.proof ?? { signed: false } } });
 
   if (method === "GET" && path === "/admin/desk") {
     const entries = [...ledger.entries.values()].sort((a, b2) => b2.createdAt - a.createdAt);
@@ -254,3 +257,28 @@ async function playersDirectory(games: GameBook, ledger: PaidLedger, q: string, 
 }
 
 export type { Entry, Payout };
+
+/**
+ * Optional wallet-signed proof for an admin action (audit). The browser signs
+ *   "SHOTCLOCK desk\naction:<METHOD> <path>\nbody:<sha256 hex of the JSON body>\nts:<ms>"
+ * with the admin wallet (signMessage) and sends it as x-desk-msg (base64) + x-desk-sig (base58/base64/hex).
+ * Returns { signed: true, sig } only when the ed25519 signature checks out for the logged-in wallet and is fresh.
+ */
+export function verifyActionProof(wallet: string, method: string, path: string, rawBody: string, msgB64: string, sig: string, now = Date.now()): { signed: boolean; sig?: string; reason?: string } {
+  if (!msgB64 || !sig) return { signed: false, reason: "no proof" };
+  try {
+    const msg = Buffer.from(msgB64, "base64").toString("utf8");
+    const m = msg.match(/^SHOTCLOCK desk\naction:(\S+) (\S+)\nbody:([0-9a-f]{64})\nts:(\d{10,16})$/);
+    if (!m) return { signed: false, reason: "bad message" };
+    if (m[1] !== method || m[2] !== path) return { signed: false, reason: "action mismatch" };
+    if (m[3] !== createHash("sha256").update(rawBody).digest("hex")) return { signed: false, reason: "body mismatch" };
+    if (Math.abs(now - Number(m[4])) > 5 * 60_000) return { signed: false, reason: "stale" };
+    const pk = base58Decode(wallet);
+    if (!pk || pk.length !== 32) return { signed: false, reason: "wallet" };
+    const cands = [base58Decode(sig), /^[0-9a-f]{128}$/i.test(sig) ? Buffer.from(sig, "hex") : null, (() => { try { return Buffer.from(sig, "base64"); } catch { return null; } })()];
+    const s = cands.find((c) => c && c.length === 64);
+    if (!s) return { signed: false, reason: "signature format" };
+    const key = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(pk)]), format: "der", type: "spki" });
+    return edVerify(null, Buffer.from(msg, "utf8"), key, Buffer.from(s)) ? { signed: true, sig } : { signed: false, reason: "bad signature" };
+  } catch (e) { return { signed: false, reason: (e as Error).message }; }
+}

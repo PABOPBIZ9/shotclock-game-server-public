@@ -7,7 +7,7 @@ import { publicPaidConfig, type PaidConfig } from "./paid/config";
 import type { PaidLedger } from "./paid/ledger";
 import type { WalletVerifier, UserVerifier } from "./paid/auth";
 import { checkBatchTransfers, fetchParsedTransaction } from "./paid/chain";
-import { handleDesk } from "./paid/desk";
+import { handleDesk, verifyActionProof } from "./paid/desk";
 import type { GameBook } from "./paid/games";
 import { emailConfig, lookupProfiles, resultEmails, summarize, treasuryBalance } from "./paid/admin";
 
@@ -53,7 +53,7 @@ export interface HttpDeps {
 }
 
 const MAX_BODY = 16_384;
-export const BUILD = "sc-beta-5";
+export const BUILD = "sc-beta-6";
 
 /** CORS_ORIGINS entries are exact origins or patterns where `*` matches letters, digits and dashes, or "*" for any. */
 export function makeOriginMatcher(origins: string[]) {
@@ -120,7 +120,7 @@ export function makeHandler(d: HttpDeps) {
         "content-type": "application/json",
         "access-control-allow-origin": origin && d.originOk(origin) ? origin : "null",
         vary: "origin",
-        "access-control-allow-headers": "content-type, authorization, x-admin-key",
+        "access-control-allow-headers": "content-type, authorization, x-admin-key, x-desk-msg, x-desk-sig",
         "access-control-allow-methods": "GET, POST, OPTIONS",
       });
       res.end(JSON.stringify(data));
@@ -221,10 +221,12 @@ export function makeHandler(d: HttpDeps) {
         const allowed = (d.adminWallets ?? []).filter(Boolean);
         if (!who?.wallet || !allowed.includes(who.wallet)) return send(403, { error: "This wallet is not an admin wallet" });
         if (!d.ledger) return send(503, { error: "paid entry disabled" });
+        const adminWallet: string = who.wallet;
         const fetchTx = d.fetchTx ?? ((s: string) => fetchParsedTransaction(d.cfg.rpcUrls ?? d.cfg.rpcUrl, s));
+        const proofOf = (b: unknown) => verifyActionProof(adminWallet, String(req.method), path, JSON.stringify(b ?? {}), String(req.headers["x-desk-msg"] ?? ""), String(req.headers["x-desk-sig"] ?? ""));
         if (d.games && /^\/admin\/(desk|games\/|players|points|audit)/.test(path)) {
           const b = req.method === "POST" ? await body(req) : {};
-          const r = await handleDesk(String(req.method), path, url, b, { cfg: d.cfg, ledger: d.ledger, games: d.games, who: { wallet: who.wallet, userId: who.userId }, fetchTx });
+          const r = await handleDesk(String(req.method), path, url, b, { cfg: d.cfg, ledger: d.ledger, games: d.games, who: { wallet: who.wallet, userId: who.userId }, fetchTx, proof: req.method === "POST" ? proofOf(b) : undefined });
           if (r) return send(r.code, r.data);
         }
         if (req.method === "GET" && path === "/admin/payouts") {
@@ -251,7 +253,7 @@ export function makeHandler(d: HttpDeps) {
         const rf = path.match(/^\/admin\/entries\/([\w-]+)\/refund$/);
         if (req.method === "POST" && rf) {
           const p = d.ledger.queueRefund(rf[1]);
-          d.games?.log({ admin: who.wallet, action: "queue_refund", target: rf[1], detail: { payout: p.id, lamports: p.amount, wallet: p.wallet } });
+          d.games?.log({ admin: who.wallet, action: "queue_refund", target: rf[1], detail: { proof: proofOf({}), payout: p.id, lamports: p.amount, wallet: p.wallet } });
           await d.ledger.flush();
           return send(200, { payout: p });
         }
@@ -272,7 +274,7 @@ export function makeHandler(d: HttpDeps) {
           const r = checkBatchTransfers(tx, who.wallet, due.map((p) => ({ to: p!.wallet, lamports: BigInt(p!.amount) })));
           if (!r.ok) return send(r.retryable ? 409 : 400, { error: r.reason, retryable: !!r.retryable });
           const done = d.ledger.markBatchPaid(due.map((p) => p!.id), sig);
-          d.games?.log({ admin: who.wallet, action: "batch_pay", target: sig, detail: { payouts: done.map((p) => ({ id: p.id, wallet: p.wallet, lamports: p.amount, kind: p.kind, matchId: p.matchId ?? null })) } });
+          d.games?.log({ admin: who.wallet, action: "batch_pay", target: sig, detail: { proof: proofOf(b), payouts: done.map((p) => ({ id: p.id, wallet: p.wallet, lamports: p.amount, kind: p.kind, matchId: p.matchId ?? null })) } });
           await d.ledger.flush();
           return send(200, { paid: done.map((p) => p.id), signature: sig });
         }
@@ -291,7 +293,7 @@ export function makeHandler(d: HttpDeps) {
             if (!r.ok) return send(r.retryable ? 409 : 400, { error: r.reason, retryable: !!r.retryable });
           }
           const payout = d.ledger.markPaid(m[1], sig);
-          d.games?.log({ admin: who.wallet, action: "mark_paid", target: m[1], detail: { signature: sig } });
+          d.games?.log({ admin: who.wallet, action: "mark_paid", target: m[1], detail: { signature: sig, proof: proofOf(b) } });
           await d.ledger.flush();
           return send(200, { payout });
         }
