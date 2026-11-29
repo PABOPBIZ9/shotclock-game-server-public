@@ -7,6 +7,7 @@ import { publicPaidConfig, type PaidConfig } from "./paid/config";
 import type { PaidLedger } from "./paid/ledger";
 import type { WalletVerifier, UserVerifier } from "./paid/auth";
 import { checkBatchTransfers, fetchParsedTransaction } from "./paid/chain";
+import { emailConfig, lookupProfiles, resultEmails, summarize, treasuryBalance } from "./paid/admin";
 
 export interface HttpDeps {
   cfg: PaidConfig;
@@ -35,7 +36,7 @@ export interface HttpDeps {
 }
 
 const MAX_BODY = 16_384;
-export const BUILD = "sc-beta-1";
+export const BUILD = "sc-beta-2";
 
 /** CORS_ORIGINS entries are exact origins or patterns where `*` matches letters, digits and dashes, or "*" for any. */
 export function makeOriginMatcher(origins: string[]) {
@@ -144,6 +145,29 @@ export function makeHandler(d: HttpDeps) {
         if (req.method === "GET" && path === "/admin/payouts") {
           return send(200, { payouts: d.ledger.queue(), wallet: who.wallet, cluster: d.cfg.cluster, durability: d.ledger.durability });
         }
+        if (req.method === "GET" && path === "/admin/ledger") {
+          const entries = [...d.ledger.entries.values()].sort((a, b) => b.createdAt - a.createdAt);
+          const payouts = d.ledger.queue().reverse();
+          const [prof, bal] = await Promise.all([lookupProfiles([...entries, ...payouts].map((x) => x.wallet)), treasuryBalance(d.cfg)]);
+          const name = (w: string) => prof.get(w)?.username ?? null;
+          return send(200, {
+            cluster: d.cfg.cluster, treasury: d.cfg.treasury, rakeBps: d.cfg.rakeBps, wallet: who.wallet, durability: d.ledger.durability,
+            treasuryLamports: bal.lamports, treasuryError: bal.error ?? null, summary: summarize(entries, payouts), email: emailConfig(),
+            entries: entries.map((e) => ({ ...e, username: name(e.wallet) })),
+            payouts: payouts.map((p) => ({ ...p, username: name(p.wallet) })),
+          });
+        }
+        if (req.method === "POST" && path === "/admin/email/results") {
+          const b = await body(req);
+          const ids = Array.isArray(b.ids) ? b.ids.map(String).slice(0, 200) : undefined;
+          return send(200, await resultEmails(d.ledger, d.cfg, ids, b.send === true));
+        }
+        const rf = path.match(/^\/admin\/entries\/([\w-]+)\/refund$/);
+        if (req.method === "POST" && rf) {
+          const p = d.ledger.queueRefund(rf[1]);
+          await d.ledger.flush();
+          return send(200, { payout: p });
+        }
         if (req.method === "GET" && path === "/admin/export") return send(200, d.ledger.snapshot());
         if (req.method === "POST" && path === "/admin/payouts/batch") {
           const b = await body(req);
@@ -166,7 +190,20 @@ export function makeHandler(d: HttpDeps) {
         const m = path.match(/^\/admin\/payouts\/([\w-]+)\/paid$/);
         if (req.method === "POST" && m) {
           const b = await body(req);
-          return send(200, { payout: d.ledger.markPaid(m[1], String(b.signature ?? "")) });
+          const sig = String(b.signature ?? "");
+          const po = d.ledger.payouts.get(m[1]);
+          if (!po) return send(404, { error: "Unknown payout" });
+          // SOL payouts are only marked paid once the transaction is confirmed on-chain and really pays this wallet.
+          if (po.status === "due" && po.currency === "SOL") {
+            if (!/^[1-9A-HJ-NP-Za-km-z]{64,90}$/.test(sig)) return send(400, { error: "Invalid signature" });
+            if (d.ledger.queue().some((p) => p.signature === sig && p.id !== po.id && p.wallet === po.wallet && p.amount === po.amount)) return send(400, { error: "Signature already used for an identical payout" });
+            const tx = await (d.fetchTx ?? ((s: string) => fetchParsedTransaction(d.cfg.rpcUrl, s)))(sig);
+            const r = checkBatchTransfers(tx, who.wallet, [{ to: po.wallet, lamports: BigInt(po.amount) }]);
+            if (!r.ok) return send(r.retryable ? 409 : 400, { error: r.reason, retryable: !!r.retryable });
+          }
+          const payout = d.ledger.markPaid(m[1], sig);
+          await d.ledger.flush();
+          return send(200, { payout });
         }
         return send(404, { error: "not found" });
       }

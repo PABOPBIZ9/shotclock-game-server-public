@@ -219,6 +219,24 @@ export class PaidLedger {
     return out;
   }
 
+  /**
+   * Owner action: queue a full refund for an entry that is paid but stuck (unfilled table), or seated for >30 min (crashed match).
+   * Idempotent: returns the existing refund if one is already queued. Settled entries cannot be refunded.
+   */
+  queueRefund(entryId: string) {
+    const e = this.entries.get(entryId);
+    if (!e) throw new Error("Unknown entry");
+    const existing = [...this.payouts.values()].find((p) => p.kind === "refund" && p.entryIds.includes(entryId));
+    if (existing) return existing;
+    const stuckSeat = e.status === "seated" && this.now() - (e.paidAt ?? e.createdAt) > 30 * 60_000;
+    if (e.status !== "paid" && !stuckSeat) throw new Error(`Entry is ${e.status}: only paid (waiting) or long-stuck seated entries can be refunded`);
+    e.status = "refund_due";
+    const p: Payout = { id: id("pay"), kind: "refund", wallet: e.wallet, currency: e.currency, amount: e.amount, usd: e.usd, entryIds: [e.id], status: "due", createdAt: this.now() };
+    this.payouts.set(p.id, p);
+    this.save();
+    return p;
+  }
+
   /** Called when a paid match finishes. rankGroups = ties grouped (skill ranking). */
   settle(matchId: string, rankGroups: string[][], walletOf: (playerId: string) => string | undefined) {
     const seated = [...this.entries.values()].filter((e) => e.matchId === matchId && e.status === "seated");

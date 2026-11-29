@@ -45,7 +45,24 @@ async function main() {
   const paid = await call("/admin/payouts/batch", { key: "k".repeat(32), tok: "owner", body: { ids: ["pay_1", "pay_2"], signature: sig } });
   assert.equal(paid.status, 200, await paid.clone().text());
   assert.equal(led.payouts.get("pay_1")!.status, "paid"); assert.equal(led.payouts.get("pay_2")!.signature, sig);
-  const health = await (await call("/health")).json() as { build: string }; assert.equal(health.build, "sc-beta-1");
+  // admin ledger view, refund queueing, single mark-paid verification, email stub
+  led.entries.set("ent_w", { id: "ent_w", wallet: B, tableKey: "t", size: 2, tier: "micro", currency: "SOL", usd: 0.035, amount: "35000000", reference: "r", recipient: A, status: "paid", createdAt: 1, paidAt: 1 });
+  led.entries.set("ent_s", { id: "ent_s", wallet: B, tableKey: "t", size: 2, tier: "micro", currency: "SOL", usd: 0.035, amount: "35000000", reference: "r2", recipient: A, status: "settled", createdAt: 1, paidAt: 1 });
+  const K = "k".repeat(32);
+  const lg = await (await call("/admin/ledger", { key: K, tok: "owner" })).json() as { entries: { id: string }[]; summary: { SOL: { collected: string } }; email: { configured: boolean } };
+  assert.equal(lg.entries.length, 2); assert.equal(lg.summary.SOL.collected, "70000000"); assert.equal(lg.email.configured, false);
+  assert.equal((await call("/admin/ledger", { key: K, tok: "other" })).status, 403);
+  const rf = await call("/admin/entries/ent_w/refund", { key: K, tok: "owner", body: {} }); assert.equal(rf.status, 200, await rf.clone().text());
+  assert.equal(led.entries.get("ent_w")!.status, "refund_due");
+  const rf2 = await (await call("/admin/entries/ent_w/refund", { key: K, tok: "owner", body: {} })).json() as { payout: { id: string } };
+  assert.equal([...led.payouts.values()].filter((p) => p.kind === "refund" && p.entryIds.includes("ent_w")).length, 1, "refund idempotent");
+  assert.equal((await call("/admin/entries/ent_s/refund", { key: K, tok: "owner", body: {} })).status, 400, "settled can't refund");
+  const em = await (await call("/admin/email/results", { key: K, tok: "owner", body: { send: true } })).json() as { configured: boolean; sent: number; needs: string[] };
+  assert.equal(em.configured, false); assert.equal(em.sent, 0); assert.ok(em.needs.length > 0);
+  led.payouts.set("pay_3", { id: "pay_3", kind: "prize", wallet: B, currency: "SOL", amount: "9", usd: 0, entryIds: [], status: "due", createdAt: 3 });
+  assert.equal((await call(`/admin/payouts/pay_3/paid`, { key: K, tok: "owner", body: { signature: sig } })).status, 400, "mark-paid verifies on-chain (tx lacks this transfer)");
+  assert.equal((await call(`/admin/payouts/${rf2.payout.id}/paid`, { key: K, tok: "owner", body: { signature: sig } })).status, 400, "refund amount mismatch rejected");
+  const health = await (await call("/health")).json() as { build: string }; assert.equal(health.build, "sc-beta-2");
   srv.close();
   console.log("B admin gate + batch ok");
 
