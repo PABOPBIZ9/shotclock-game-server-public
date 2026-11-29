@@ -11,9 +11,12 @@ import { dynamicWalletVerifier, dynamicUserVerifier } from "./paid/auth";
 import { ENTRY_TIERS } from "../src/shared/config";
 import { earnAward, ensureSc3Schema, mttNeonStore, recordMatch, sc3Enabled, sc3Probe, usernameFor } from "./sc3";
 import { MttDirector, bindMttSocket, launchDayDefs } from "./mtt";
+import { rollSeries, seriesDefs } from "./series";
 import { makeHandler, makeOriginMatcher } from "./http";
 import { GameBook } from "./paid/games";
 import { allBombPopsSnapshots, eventSnapshot, registerEvent, unregisterEvent } from "./events";
+import { Social, presenceFor } from "./social";
+import { neon } from "@neondatabase/serverless";
 
 const PORT = Number(process.env.PORT) || 4000;
 // Default: only the SHOTCLOCK sites (and Vercel previews / local dev). Set CORS_ORIGINS to override ("*" = any).
@@ -37,6 +40,29 @@ const owners = new Map<string, string>();
 const games = new GameBook();
 if (ledger) ledger.isBlocked = (w) => games.isBanned(w);
 let probe: { at: number; v: Record<string, unknown> } = { at: 0, v: {} };
+
+/** Usernames for chat and the winners ticker (cached; null = no profile yet, so no chat). */
+const nameCache = new Map<string, { v: string | null; at: number }>();
+const sqlSocial = (process.env.DATABASE_URL || "").trim() ? neon(String(process.env.DATABASE_URL).trim()) : null;
+async function usernameOf(userId: string): Promise<string | null> {
+  const c = nameCache.get(userId);
+  if (c && Date.now() - c.at < 10 * 60_000) return c.v;
+  if (!sqlSocial) return null;
+  try {
+    const r = (await sqlSocial`SELECT username FROM sc3_profiles WHERE user_id = ${userId}`) as { username: string }[];
+    const v = r[0]?.username ?? null; nameCache.set(userId, { v, at: Date.now() }); return v;
+  } catch { return c?.v ?? null; }
+}
+const social = new Social({
+  now: () => Date.now(),
+  emit: (room, ev, data) => io.to(`chat:${room}`).emit(ev, data),
+  nameFor: usernameOf,
+  report: async ({ room, msg, reporterId }) => {
+    if (!sqlSocial) return;
+    await sqlSocial`CREATE TABLE IF NOT EXISTS sc3_chat_reports (id bigserial PRIMARY KEY, room text NOT NULL, msg_id text NOT NULL, author_id text NOT NULL, author_name text, body text NOT NULL, reporter_id text NOT NULL, at timestamptz NOT NULL DEFAULT now())`;
+    await sqlSocial`INSERT INTO sc3_chat_reports (room, msg_id, author_id, author_name, body, reporter_id) VALUES (${room}, ${msg.id}, ${msg.userId}, ${msg.name}, ${msg.text}, ${reporterId})`;
+  },
+});
 
 const lobby: Lobby = new Lobby(
   {
@@ -63,6 +89,13 @@ const lobby: Lobby = new Lobby(
         userId: users.get(p.id)!, place: place.get(p.id) ?? m.players.length, field: m.players.length,
         score: Math.round(p.score), correct: p.correct, best: p.best ?? 0,
       }));
+      // Winners ticker (signed-in players with a username only; guests never shown).
+      const top = groups[0] ?? [];
+      if (m.players.length > 1) for (const id of top) {
+        const uid = users.get(id);
+        if (uid) void usernameOf(uid).then((name) => name && social.addWinner({ name, tier: info.tier, format: m.format, size: m.players.length, at: Date.now() }));
+      }
+      social.dropRoom(`t:${m.id}`);
       if (!players.length) return;
       const winBonus = ENTRY_TIERS.find((t) => t.id === info.tier)?.pointsReward ?? 250;
       recordMatch({ matchId: m.id + "-" + Date.now().toString(36), deckId: m.deck.id, format: m.format, tier: info.tier, winBonus, players })
@@ -77,7 +110,7 @@ const lobby: Lobby = new Lobby(
 /** pid -> number of connected sockets (tournament presence). */
 const presence = new Map<string, number>();
 const mtt = new MttDirector(
-  launchDayDefs(),
+  [...launchDayDefs(), ...seriesDefs(Date.now())],
   {
     now: () => Date.now(),
     emit: (room, ev, data) => io.to(room).emit(ev, data),
@@ -126,6 +159,8 @@ const http = createServer(
       checkPaidIntent: (k, tier, wallet) => mtt.checkPaidIntent(k, tier, wallet),
       admin: () => mtt.adminView(),
     },
+    live: () => ({ queues: lobby.lobbyInfo(), stats: lobby.stats(), winners: social.winners.slice(0, 20), now: Date.now() }),
+    presence: (ids: string[]) => presenceFor(ids, users, lobby as never),
     events: {
       list: () => allBombPopsSnapshots(),
       get: (id) => eventSnapshot(id),
@@ -212,10 +247,42 @@ io.on("connection", (socket) => {
     if (typeof ack === "function") ack({ ok });
   });
   socket.on("disconnect", () => seat && lobby.disconnect(seat.id));
+
+  // Table chat: the room is always derived from where this player is seated or waiting, never from the client.
+  const chatRoom = () => {
+    if (!seat) return null;
+    const mid = lobby.playerMatch.get(seat.id);
+    if (mid) return `t:${mid}`;
+    for (const q of lobby.queues.values()) if (q.seats.some((s) => s.id === seat!.id)) return `q:${q.key}`;
+    return null;
+  };
+  let joined: string | null = null;
+  socket.on("chat:join", (_: unknown, ack?: (r: unknown) => void) => {
+    const room = chatRoom();
+    if (joined && joined !== room) socket.leave(`chat:${joined}`);
+    joined = room;
+    if (room) socket.join(`chat:${room}`);
+    if (typeof ack === "function") ack({ ok: !!room, room, history: room ? social.recent(room) : [], canPost: !!(seat && users.get(seat.id)) });
+  });
+  socket.on("chat:send", async (text: unknown, ack?: (r: unknown) => void) => {
+    const room = chatRoom();
+    const r = room ? await social.post(room, seat ? users.get(seat.id) : undefined, text) : { ok: false, error: "Take a seat to chat" };
+    if (typeof ack === "function") ack(r);
+  });
+  socket.on("chat:report", async (p: { id?: string }, ack?: (r: unknown) => void) => {
+    const room = chatRoom();
+    const r = room ? await social.report(room, String(p?.id ?? ""), seat ? users.get(seat.id) : undefined) : { ok: false, error: "Not at a table" };
+    if (typeof ack === "function") ack(r);
+  });
+  socket.on("presence", (p: { ids?: unknown }, ack?: (r: unknown) => void) => {
+    const ids = Array.isArray(p?.ids) ? p.ids.map((x) => String(x).slice(0, 80)) : [];
+    if (typeof ack === "function") ack({ ok: true, presence: presenceFor(ids, users, lobby as never) });
+  });
 });
 
 setInterval(() => lobby.tick(), 250);
 setInterval(() => mtt.tick(), 250);
+setInterval(() => { if (mtt.ready) rollSeries(mtt, Date.now()); }, 60_000);
 setInterval(() => { for (const t of mtt.events.values()) if (t.phase === "round" || t.phase === "break" || Date.now() > t.def.startAt - 3_600_000) io.to(`mtt:${t.def.id}`).emit("mtt:state", mtt.summary(t.def.id)); }, 3000);
 setInterval(() => io.emit("lobby", { queues: lobby.lobbyInfo(), stats: lobby.stats(), events: allBombPopsSnapshots() }), 3000);
 

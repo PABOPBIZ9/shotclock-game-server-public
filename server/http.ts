@@ -12,6 +12,10 @@ import type { GameBook } from "./paid/games";
 import { emailConfig, lookupProfiles, resultEmails, summarize, treasuryBalance } from "./paid/admin";
 
 export interface HttpDeps {
+  /** Lobby activity for the website: open tables (seated counts), totals and recent winners. */
+  live?: () => unknown;
+  /** Seated/waiting status for verified user ids (friends playing now). */
+  presence?: (userIds: string[]) => unknown;
   cfg: PaidConfig;
   ledger?: PaidLedger;
   verifyWallet?: WalletVerifier;
@@ -128,6 +132,14 @@ export function makeHandler(d: HttpDeps) {
       if (path === "/" || path === "/health") {
         const extra = d.health ? await d.health().catch(() => ({})) : {};
         return send(200, { ok: true, service: "huddle-game-server", build: BUILD, node: process.version, ...d.stats(), ...extra });
+      }
+
+      if (path === "/live" && req.method === "GET") {
+        return send(200, d.live ? d.live() : { queues: d.lobbyInfo?.() ?? [], stats: d.stats(), winners: [] });
+      }
+      if (path === "/presence" && req.method === "GET") {
+        const ids = String(url.searchParams.get("u") ?? "").split(",").map((s) => s.trim().slice(0, 80)).filter(Boolean).slice(0, 200);
+        return send(200, { presence: d.presence ? d.presence(ids) : {} });
       }
 
       if (path === "/queues" && req.method === "GET") {

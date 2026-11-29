@@ -27,8 +27,8 @@ export interface FormatDef {
 }
 
 /** Capped table sizes (heads-up = 2). Multi-table tournaments are uncapped. */
-export const TABLE_SIZES = [2, 3, 6, 8, 9, 45, 90, 180] as const;
-export const SNG_SIZES = [3, 6, 8, 9, 45, 90, 180] as const;
+export const TABLE_SIZES = [2, 3, 6, 8, 9, 18, 45, 90, 180] as const;
+export const SNG_SIZES = [3, 6, 8, 9, 18, 45, 90, 180] as const;
 export const MTT_MAX = 100_000;
 
 export const FORMATS: Record<Format, FormatDef> = {
