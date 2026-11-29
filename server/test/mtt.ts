@@ -1,7 +1,7 @@
 /** Tournament simulation: full Launch Day runs with simulated players on a fake clock (no sockets, no network). */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { MttDirector, launchDayDefs, isSmallField, smallFieldPoints, SMALL_FIELD_MAX, mttPayoutTable, mttPlacesPaid, roundPlan, tableSizes, advanceCount, pidFor, MTT_RULES, bindMttSocket } from "../mtt";
+import { MttDirector, launchDayDefs, isSmallField, smallFieldPoints, SMALL_FIELD_MAX, mttPayoutTable, mttPlacesPaid, launchFreerollPlaces, launchFreerollTable, LAUNCH_FREEROLL_POOL, roundPlan, tableSizes, advanceCount, pidFor, MTT_RULES, bindMttSocket } from "../mtt";
 import { PaidLedger, base58 } from "../paid/ledger";
 import { prizePool } from "../../src/shared/config";
 
@@ -111,8 +111,10 @@ async function main() {
     const noShows = [0, 1, 2].map((i) => t.parts.get(pidFor(`u:user${i}`))!);
     assert.ok(noShows.every((p) => p.outRound === 1), "no-shows bust in round 1");
     const prizes = [...t.parts.values()].filter((p) => p.prizePts).sort((a, b) => a.place! - b.place!);
-    assert.equal(prizes.length, mttPlacesPaid(23));
-    assert.equal(prizes[0].prizePts, 5000);
+    assert.equal(prizes.length, launchFreerollPlaces(23));
+    assert.equal(prizes[0].prizePts, launchFreerollTable(23)[0]);
+    assert.equal(launchFreerollTable(23).reduce((a, b) => a + b, 0), LAUNCH_FREEROLL_POOL);
+    assert.equal(launchFreerollPlaces(5), 5, "small Launch freeroll: everyone places");
     assert.ok(r.awards.some((a) => a.key === "mtt:prize:launch-free"));
     assert.ok(r.awards.some((a) => a.key === "mtt:ft:launch-free"));
     assert.ok(r.emits.some((e) => e.ev === "mtt:match"));

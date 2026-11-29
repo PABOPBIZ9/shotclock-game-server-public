@@ -90,12 +90,28 @@ export function tableSizes(n: number): number[] {
   return Array.from({ length: k }, (_, i) => Math.floor(n / k) + (i < n % k ? 1 : 0));
 }
 
-/** Places paid: about the top 15% (min 1). */
+/** Share of the field that gets paid (18-theme): 18% of entrants, rounded up, min 1. */
+export const PAID_PCT = 18;
 export function mttPlacesPaid(n: number) {
-  if (n <= 3) return 1;
-  if (n <= 6) return 2;
-  if (n <= 10) return 3;
-  return Math.max(3, Math.round(n * 0.15));
+  if (n <= 1) return 1;
+  return Math.min(n, Math.max(1, Math.ceil((n * PAID_PCT) / 100)));
+}
+
+/** Launch Day Freeroll: a guaranteed 350,000 PlayPoints pool ("tree fiddy"). Pays 18% of the field, never fewer than 9 places, so a small field (9 or fewer) all place. */
+export const LAUNCH_FREEROLL_POOL = 350_000;
+export const LAUNCH_FREEROLL_MIN_PLACES = 9;
+export const isLaunchFreeroll = (d: { paid: boolean; id: string }) => !d.paid && d.id.startsWith("launch-");
+export function launchFreerollPlaces(n: number) {
+  return Math.max(1, Math.min(n, Math.max(LAUNCH_FREEROLL_MIN_PLACES, mttPlacesPaid(n))));
+}
+/** Points per place for the Launch Day Freeroll (sum = LAUNCH_FREEROLL_POOL, top-heavy 1/(i+1) curve). */
+export function launchFreerollTable(n: number): number[] {
+  const paid = launchFreerollPlaces(n);
+  const w = Array.from({ length: paid }, (_, i) => 1 / (i + 1));
+  const sum = w.reduce((a, b) => a + b, 0);
+  const pts = w.map((x) => Math.floor((LAUNCH_FREEROLL_POOL * x) / sum));
+  pts[0] += LAUNCH_FREEROLL_POOL - pts.reduce((a, b) => a + b, 0);
+  return pts;
 }
 
 /** Fraction of the net pool per place (sums to 1). Top-heavy with a min-cash of ~1.5x the buy-in on bigger fields. */
@@ -149,11 +165,11 @@ export const isSmallField = (d: { paid: boolean; id: string }, n: number) => sma
 export const smallFieldPoints = (place: number) => SMALL_FIELD_POINTS[place - 1] ?? SMALL_FIELD_POINTS[SMALL_FIELD_POINTS.length - 1];
 
 /** PlayPoints for taking part (before the OG/beta multiplier), awarded once round 1 ends and only to players who answered at least one question. Registering alone earns nothing, so sign-ups can't be farmed. */
-export const REG_POINTS: Record<string, number> = { free: 250, mini: 300, micro: 500, low: 1000, mid: 2500, degen: 6000, whale: 20000 };
+export const REG_POINTS: Record<string, number> = { free: 1188, mini: 1800, micro: 3456, low: 5400, mid: 9000, degen: 18000, whale: 36000 };
 /** Shown when a player tries to join a second event that starts at the same moment. Names the event they're already in. */
 export const sameTimeMsg = (other: Tournament) => `You're already registered for ${other.def.name}, which starts at the same time. You can play one tournament per start time.`;
-export const ROUND_POINTS = 250; // each round survived
-export const FINAL_TABLE_POINTS = 1000;
+export const ROUND_POINTS = 369; // each round survived
+export const FINAL_TABLE_POINTS = 3456;
 
 export const pidFor = (key: string) => "p" + createHash("sha256").update("mtt|" + key).digest("hex").slice(0, 16);
 
@@ -502,7 +518,14 @@ export class MttDirector {
       }));
     } else {
       const small = isSmallField(t.def, field);
+      const launchFree = isLaunchFreeroll(t.def) ? launchFreerollTable(field) : null;
       for (const p of t.parts.values()) {
+        if (launchFree) {
+          // Launch Day Freeroll: 350,000 pts split over the top places; only players who actually played can cash.
+          const pts = t.played && !t.played.has(p.pid) ? 0 : (launchFree[p.place! - 1] ?? 0);
+          if (pts) { p.prizePts = pts; void this.awardTo(p, `mtt:prize:${t.def.id}`, pts, "mtt:prize"); }
+          continue;
+        }
         // Small field: everyone who actually played places (idle sign-ups get nothing, so it can't be farmed).
         const pts = small ? (t.played?.has(p.pid) ? smallFieldPoints(p.place!) : 0) : freerollPoints(p.place!, paidPlaces);
         if (pts) { p.prizePts = pts; void this.awardTo(p, `mtt:prize:${t.def.id}`, pts, "mtt:prize"); }
@@ -589,14 +612,17 @@ export class MttDirector {
       round: r?.n ?? 0, final: !!r?.final, tables: r?.tables.length ?? 0, nextAt: t.nextAt,
       plan: roundPlan(t.parts.size || n),
       pool: pool ? { gross: pool.gross, net: pool.net, rake: pool.rake } : null,
-      placesPaid: isSmallField(t.def, field) ? field : mttPlacesPaid(field), payoutTable: mttPayoutTable(field),
-      freerollPrizes: t.def.paid ? undefined : isSmallField(t.def, field)
+      placesPaid: isLaunchFreeroll(t.def) ? launchFreerollPlaces(field) : isSmallField(t.def, field) ? field : mttPlacesPaid(field), payoutTable: mttPayoutTable(field),
+      paidPct: PAID_PCT,
+      prizePoolPts: isLaunchFreeroll(t.def) ? LAUNCH_FREEROLL_POOL : undefined,
+      freerollPrizes: t.def.paid ? undefined : isLaunchFreeroll(t.def) ? launchFreerollTable(field) : isSmallField(t.def, field)
         ? Array.from({ length: field }, (_, i) => smallFieldPoints(i + 1))
         : Array.from({ length: mttPlacesPaid(field) }, (_, i) => freerollPoints(i + 1, mttPlacesPaid(field))),
       /** Free events (not Launch Day): with SMALL_FIELD_MAX or fewer players, everyone places. */
       smallField: smallFieldEligible(t.def) ? { max: SMALL_FIELD_MAX, active: n <= SMALL_FIELD_MAX, points: SMALL_FIELD_POINTS } : undefined,
       regPoints: REG_POINTS[t.def.tier] ?? 250,
       players: (t.parts.size ? [...t.parts.values()] : regs).slice(0, 300).map((p) => p.name),
+      roundPoints: ROUND_POINTS, finalTablePoints: FINAL_TABLE_POINTS,
       rules: { secondsPerQ: SPEEDS[MTT_RULES.speed].seconds, questionsPerRound: 12, tableMax: MTT_RULES.tableMax, breakMin: MTT_RULES.breakMs / 60_000, finalBreakMin: MTT_RULES.finalBreakMs / 60_000, advance: "Top third (min 6) of each round", finalTable: MTT_RULES.finalTableMax },
       cancelReason: t.cancelReason, leaders, results,
       you: mine ? { registered: true, alive: mine.alive, outRound: mine.outRound, place: mine.place, prizeSol: mine.prizeSol, prizePts: mine.prizePts } : who ? { registered: false } : undefined,
