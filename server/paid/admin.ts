@@ -13,7 +13,7 @@ const sqlOrNull = () => {
   return url ? neon(url) : null;
 };
 
-/** wallet -> username (shared sc3_profiles). Also e-mail if a profiles.email column exists (it does not today). */
+/** wallet -> username (shared sc3_profiles) plus the optional e-mail players add in the Boost sheet (sc3_profile_ext.email). */
 export async function lookupProfiles(wallets: string[]): Promise<Map<string, Profile>> {
   const out = new Map<string, Profile>();
   const q = sqlOrNull();
@@ -24,9 +24,9 @@ export async function lookupProfiles(wallets: string[]): Promise<Map<string, Pro
     for (const r of rows) out.set(r.wallet, { username: r.username });
   } catch { /* profiles table unavailable: show wallets only */ }
   try {
-    const rows = (await q`SELECT wallet, email FROM sc3_profiles WHERE wallet = ANY(${list}) AND email IS NOT NULL AND email <> ''`) as { wallet: string; email: string }[];
+    const rows = (await q`SELECT p.wallet, x.email FROM sc3_profiles p JOIN sc3_profile_ext x ON x.user_id = p.user_id WHERE p.wallet = ANY(${list}) AND x.email IS NOT NULL AND x.email <> ''`) as { wallet: string; email: string }[];
     for (const r of rows) { const p = out.get(r.wallet); if (p) p.email = r.email; }
-  } catch { /* no email column yet */ }
+  } catch { /* sc3_profile_ext not created yet */ }
   return out;
 }
 
@@ -86,7 +86,7 @@ const solStr = (l: string) => (Number(BigInt(l)) / 1e9).toLocaleString("en-US", 
 
 /**
  * Draft (and, only when an e-mail provider is configured AND `send` is true, send) result e-mails for PAID payouts.
- * Recipients come from profile e-mails; today profiles store none, so this normally returns 0 drafts.
+ * Recipients are the optional emails players saved on their profile (sc3_profile_ext.email).
  */
 export async function resultEmails(
   ledger: PaidLedger, cfg: PaidConfig, ids: string[] | undefined, send: boolean,
@@ -110,7 +110,7 @@ export async function resultEmails(
   }
   const needs = [
     ...(cfgE.configured ? [] : ["Set RESEND_API_KEY and EMAIL_FROM on the game server (Railway) to turn sending on."]),
-    ...(drafts.length || !paid.length ? [] : ["No player e-mail addresses are stored yet. Add an email column to sc3_profiles (or collect e-mail at sign-up) so there is someone to send to."]),
+    ...(drafts.length || !paid.length ? [] : ["None of these winners has added an email yet (it is optional in the profile Boost sheet), so there is nobody to send to."]),
   ];
   const result = { configured: cfgE.configured, provider: cfgE.provider, candidates: paid.length, noEmail, drafts, sent: 0, failed: 0, needs };
   if (!send || !cfgE.configured || !drafts.length) return result;
