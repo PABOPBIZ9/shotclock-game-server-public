@@ -73,7 +73,7 @@ function rowToPayout(r: Record<string, unknown>): Payout {
     id: String(r.id), kind: r.kind === "refund" ? "refund" : "prize", wallet: String(r.wallet),
     currency: r.currency === "SOL" ? "SOL" : "USDC", amount: String(r.amount), usd: Number(r.usd),
     place: r.place != null ? Number(r.place) : undefined, matchId: r.match_id ? String(r.match_id) : undefined,
-    entryIds: (r.entry_ids as string[]) || [], status: r.status === "paid" ? "paid" : "due",
+    entryIds: (r.entry_ids as string[]) || [], status: r.status === "paid" ? "paid" : r.status === "void" ? "void" : "due",
     signature: r.signature ? String(r.signature) : undefined, createdAt: new Date(String(r.created_at)).getTime(),
   };
 }

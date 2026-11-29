@@ -45,9 +45,11 @@ export interface Payout {
   place?: number;
   matchId?: string;
   entryIds: string[];
-  status: "due" | "paid";
+  /** void = replaced by an owner custom split (never paid). */
+  status: "due" | "paid" | "void";
   signature?: string;
   createdAt: number;
+  note?: string;
 }
 
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -140,6 +142,7 @@ export class PaidLedger {
   createIntent(input: { wallet: string; tableKey: string; size: number; tier: string; currency: "USDC" | "SOL"; ageConfirmed: boolean; region?: string }) {
     if (!this.cfg.enabled) throw new Error("Paid entry is disabled");
     if (!isAddress(input.wallet)) throw new Error("Invalid wallet");
+    if (this.isBlocked?.(input.wallet)) throw new Error("This wallet cannot enter paid tables. Contact support.");
     const tier = tierById(input.tier);
     if (!tier || !tier.paid) throw new Error("Unknown paid tier");
     // The seat this entry buys is fixed by the table key: it must name the SAME tier (price) and a real table size.
@@ -258,6 +261,40 @@ export class PaidLedger {
     return p;
   }
 
+  /** Optional ban check (owner desk). Banned wallets cannot create paid entries. */
+  isBlocked?: (wallet: string) => boolean;
+
+  /** Net prize pool of a match in base units: entries minus the fee each entry paid (fee wallet) or the rake for legacy entries. */
+  poolOf(matchId: string) {
+    const es = [...this.entries.values()].filter((e) => e.matchId === matchId && ["seated", "settled"].includes(e.status));
+    let gross = 0n, fees = 0n;
+    for (const e of es) { gross += BigInt(e.amount); fees += e.feeAmount ? BigInt(e.feeAmount) : (BigInt(e.amount) * BigInt(this.cfg.rakeBps)) / 10_000n; }
+    return { entries: es, gross, fees, net: gross - fees, currency: es[0]?.currency ?? "SOL" };
+  }
+
+  /**
+   * Owner custom split for a finished (or aborted) paid match: voids the due standard prizes and queues the given ones.
+   * Total may not exceed the net pool. Paid prizes are never touched.
+   */
+  customSplit(matchId: string, items: { wallet: string; lamports: bigint; place?: number }[], note = "") {
+    const pool = this.poolOf(matchId);
+    if (!pool.entries.length) throw new Error("No paid entries in this game");
+    if (pool.currency !== "SOL") throw new Error("Custom splits support SOL games only");
+    const prizes = [...this.payouts.values()].filter((p) => p.kind === "prize" && p.matchId === matchId);
+    const paid = prizes.filter((p) => p.status === "paid").reduce((n, p) => n + BigInt(p.amount), 0n);
+    const total = items.reduce((n, i) => n + i.lamports, 0n);
+    if (!items.length || items.length > 40) throw new Error("1 to 40 winners");
+    if (items.some((i) => !isAddress(i.wallet) || i.lamports <= 0n)) throw new Error("Each winner needs a valid wallet and an amount above 0");
+    if (total + paid > pool.net) throw new Error(`Split ${total} exceeds what is left of the net pool (${pool.net - paid} lamports)`);
+    for (const p of prizes) if (p.status === "due") { p.status = "void"; p.note = "replaced by custom split"; }
+    const out: Payout[] = items.map((i) => ({ id: id("pay"), kind: "prize", wallet: i.wallet, currency: "SOL", amount: i.lamports.toString(), usd: Number(i.lamports) / 1e9, place: i.place, matchId,
+      entryIds: pool.entries.filter((e) => e.wallet === i.wallet).map((e) => e.id), status: "due", createdAt: this.now(), note: note.slice(0, 200) || "custom split" }));
+    out.forEach((p) => this.payouts.set(p.id, p));
+    pool.entries.forEach((e) => (e.status = "settled"));
+    this.save();
+    return out;
+  }
+
   /** Called when a paid match finishes. rankGroups = ties grouped (skill ranking). */
   settle(matchId: string, rankGroups: string[][], walletOf: (playerId: string) => string | undefined) {
     const seated = [...this.entries.values()].filter((e) => e.matchId === matchId && e.status === "seated");
@@ -286,6 +323,7 @@ export class PaidLedger {
     if (!p) throw new Error("Unknown payout");
     if (!/^[1-9A-HJ-NP-Za-km-z]{64,90}$/.test(signature)) throw new Error("Invalid signature");
     if (p.status === "paid") return p;
+    if (p.status === "void") throw new Error("This payout was replaced by a custom split");
     p.status = "paid";
     p.signature = signature;
     if (p.kind === "refund") p.entryIds.forEach((i) => { const e = this.entries.get(i); if (e) e.status = "refunded"; });

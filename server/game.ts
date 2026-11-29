@@ -28,6 +28,8 @@ export interface Hooks {
   now(): number;
   /** Called once when a match finishes (server-authoritative results). */
   onFinished?(m: Match, info: { tier: string; paid: boolean }): void;
+  /** Question seed for a new match (provably-fair commit). Defaults to Math.random. */
+  seed?(matchId: string): number;
 }
 
 interface Queue {
@@ -46,7 +48,8 @@ export class Lobby {
   paidMatches = new Map<string, boolean>();
   matchTier = new Map<string, string>();
   private n = 0;
-  private wallets = new Map<string, string>();
+  /** playerId -> verified wallet (paid seats). */
+  readonly wallets = new Map<string, string>();
   /** Last activity for queue seats (reconnect grace). */
   private lastSeen = new Map<string, number>();
   constructor(private hooks: Hooks, private ledger?: PaidLedger, private paidEnabled = false) {}
@@ -165,7 +168,7 @@ export class Lobby {
     const paid = q.req.tier !== "free";
     // Paid tables: pure skill ranking (correct, then total time; ties share prizes).
     const m = new Match({
-      id, format: q.req.format, speed: q.req.speed, deck, seed: Math.floor(Math.random() * 2 ** 31),
+      id, format: q.req.format, speed: q.req.speed, deck, seed: this.hooks.seed?.(id) ?? Math.floor(Math.random() * 2 ** 31),
       rankBy: paid ? "skill" : "points", maxPlayers: q.req.format === "tournament" ? FORMATS.tournament.max : q.req.size,
     });
     const seats = q.seats.splice(0, m.maxPlayers);

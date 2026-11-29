@@ -54,7 +54,7 @@ export function summarize(entries: Entry[], payouts: Payout[]): Record<string, T
   const out: Record<string, Totals> = {};
   for (const cur of ["SOL", "USDC"] as const) {
     const es = entries.filter((e) => e.currency === cur);
-    const ps = payouts.filter((p) => p.currency === cur);
+    const ps = payouts.filter((p) => p.currency === cur && p.status !== "void");
     const sum = (xs: { amount: string }[]) => xs.reduce((n, x) => n + BigInt(x.amount), 0n);
     const confirmed = es.filter((e) => ["paid", "seated", "settled", "refund_due", "refunded"].includes(e.status));
     const settled = es.filter((e) => e.status === "settled");

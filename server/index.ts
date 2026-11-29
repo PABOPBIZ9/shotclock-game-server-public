@@ -12,6 +12,7 @@ import { ENTRY_TIERS } from "../src/shared/config";
 import { earnAward, ensureSc3Schema, mttNeonStore, recordMatch, sc3Enabled, sc3Probe, usernameFor } from "./sc3";
 import { MttDirector, bindMttSocket, launchDayDefs } from "./mtt";
 import { makeHandler, makeOriginMatcher } from "./http";
+import { GameBook } from "./paid/games";
 import { allBombPopsSnapshots, eventSnapshot, registerEvent, unregisterEvent } from "./events";
 
 const PORT = Number(process.env.PORT) || 4000;
@@ -32,14 +33,27 @@ const adminWallets = (process.env.ADMIN_WALLETS || [cfg.treasury, ...cfg.legacyT
 const users = new Map<string, string>();
 /** playerId -> the verified Dynamic user that first claimed it. Stops anyone from taking over another player's seat/match by sending their id. */
 const owners = new Map<string, string>();
+/** Owner desk: game records, audit log, bans. */
+const games = new GameBook();
+if (ledger) ledger.isBlocked = (w) => games.isBanned(w);
 let probe: { at: number; v: Record<string, unknown> } = { at: 0, v: {} };
 
 const lobby: Lobby = new Lobby(
   {
     now: () => Date.now(),
-    emitMatch: (ids, snap) => ids.forEach((id) => io.to(id).emit("match", snap)),
+    emitMatch: (ids, snap) => {
+      ids.forEach((id) => io.to(id).emit("match", snap));
+      try {
+        const paid = !!lobby.paidMatches.get(snap.id);
+        const walletOf = (pid: string) => lobby.wallets.get(pid);
+        games.observe(snap as never, { tier: lobby.matchTier.get(snap.id) ?? "free", paid, walletOf, userOf: (pid) => users.get(pid),
+          entryOf: (pid) => { const w = walletOf(pid); return w && ledger ? [...ledger.entries.values()].find((e) => e.matchId === snap.id && e.wallet === w)?.id : undefined; } });
+      } catch (e) { console.warn("gamebook observe", (e as Error).message); }
+    },
+    seed: (matchId) => games.seedFor(matchId),
     emitQueue: (id, info) => io.to(id).emit("queue", info),
     onFinished: (m, info) => {
+      try { games.finish(m, { payouts: ledger ? [...ledger.payouts.values()].filter((p) => p.matchId === m.id).length : 0 }); } catch (e) { console.warn("gamebook finish", (e as Error).message); }
       // Server-authoritative results: placings come from the match engine, never from the browser.
       const groups = m.rankGroups();
       const place = new Map<string, number>();
@@ -99,6 +113,7 @@ const http = createServer(
     lobbyInfo: () => lobby.lobbyInfo(),
     verifyUser,
     adminWallets,
+    games,
     health: async () => {
       if (Date.now() - probe.at > 60_000) probe = { at: Date.now(), v: await sc3Probe() };
       return { ledger: ledger ? ledger.durability : { store: "off" }, results: probe.v };
@@ -172,6 +187,7 @@ io.on("connection", (socket) => {
   socket.on("queue", (req: Record<string, unknown>, ack?: (r: unknown) => void) => {
     try {
       if (!seat) throw new Error("Say hello first");
+      if (games.isBanned(seat.wallet, users.get(seat.id))) throw new Error("This account can't join tables. Contact support.");
       // Soft launch: Bomb Pops only. Paid seats require verified ledger entry when enabled.
       const deckId = String(req?.deckId || "");
       const tier = String(req?.tier || "free");
@@ -210,6 +226,8 @@ async function boot() {
       console.log(`Paid ledger: ${ledger.durability.store}, ${ledger.durability.entries} entries, ${ledger.durability.payouts} payouts`);
     } catch (e) { ledger.durability.lastError = (e as Error).message; console.warn("Paid ledger Neon hydrate failed", (e as Error).message); }
   }
+  try { await games.hydrate(); } catch (e) { games.durability.lastError = (e as Error).message; console.warn("gamebook hydrate", (e as Error).message); }
+  games.markAbortedExcept(new Set(lobby.matches.keys()));
   if (sc3Enabled()) await ensureSc3Schema().catch((e) => console.warn("results schema", (e as Error).message));
   await Promise.race([mtt.hydrate(), new Promise((_, rej) => setTimeout(() => rej(new Error("mtt hydrate timeout")), 20_000))])
     .catch((e) => { console.warn("Tournament registrations hydrate failed", (e as Error).message); mtt.ready = true; });
