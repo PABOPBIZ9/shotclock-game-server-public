@@ -32,7 +32,7 @@ export async function lookupProfiles(wallets: string[]): Promise<Map<string, Pro
 
 export async function treasuryBalance(cfg: PaidConfig, fetchImpl: typeof fetch = fetch): Promise<{ lamports: string | null; error?: string }> {
   // Use the failover list when the config has one, else the single RPC URL.
-  const urls = (cfg as { rpcUrls?: string[] }).rpcUrls ?? [cfg.rpcUrl];
+  const urls = cfg.rpcUrls ?? [cfg.rpcUrl];
   let error = "no RPC";
   for (const url of urls) {
     try {

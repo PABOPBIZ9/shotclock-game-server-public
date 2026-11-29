@@ -197,7 +197,7 @@ export function makeHandler(d: HttpDeps) {
           if (po.status === "due" && po.currency === "SOL") {
             if (!/^[1-9A-HJ-NP-Za-km-z]{64,90}$/.test(sig)) return send(400, { error: "Invalid signature" });
             if (d.ledger.queue().some((p) => p.signature === sig && p.id !== po.id && p.wallet === po.wallet && p.amount === po.amount)) return send(400, { error: "Signature already used for an identical payout" });
-            const tx = await (d.fetchTx ?? ((s: string) => fetchParsedTransaction(d.cfg.rpcUrl, s)))(sig);
+            const tx = await (d.fetchTx ?? ((s: string) => fetchParsedTransaction(d.cfg.rpcUrls ?? d.cfg.rpcUrl, s)))(sig);
             const r = checkBatchTransfers(tx, who.wallet, [{ to: po.wallet, lamports: BigInt(po.amount) }]);
             if (!r.ok) return send(r.retryable ? 409 : 400, { error: r.reason, retryable: !!r.retryable });
           }
