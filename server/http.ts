@@ -1,6 +1,6 @@
 /** HTTP routes: health, public paid config, entry intents/confirm, admin payout queue. */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { ENTRY_TIERS, payoutTable } from "../src/shared/config";
 import { SNG_SIZES } from "../src/shared/match";
 import { publicPaidConfig, type PaidConfig } from "./paid/config";
@@ -35,6 +35,8 @@ export interface HttpDeps {
   games?: GameBook;
   /** Test hook for on-chain batch verification. */
   fetchTx?: (signature: string) => Promise<Record<string, unknown> | null>;
+  /** Claim (first use) or check ownership of a player id for a verified user. Returns false when another account owns it. */
+  claimPlayerId?: (playerId: string, userId: string) => boolean;
   /** Scheduled tournaments (Blastoff Sunday: Launch Day). */
   mtt?: {
     list: (who?: { userId?: string; wallet?: string }) => unknown[];
@@ -106,6 +108,9 @@ export function checkGeoToken(token: string, secret: string, now = Date.now()): 
   return { ok: true, region: String(g.r ?? "") };
 }
 
+/** Player id derived from the verified account (used when the browser sends none). */
+export const accountPlayerId = (userId: string) => "u" + createHash("sha256").update(userId).digest("hex").slice(0, 20);
+
 function adminOk(req: IncomingMessage, key: string) {
   const got = String(req.headers["x-admin-key"] ?? "");
   if (!key || got.length !== key.length) return false;
@@ -157,23 +162,24 @@ export function makeHandler(d: HttpDeps) {
         return send(200, snap);
       }
 
-      if (path === "/events/register" && req.method === "POST") {
+      if ((path === "/events/register" || path === "/events/unregister") && req.method === "POST") {
         if (!d.events) return send(503, { error: "events unavailable" });
+        // Signed-in players only, and only for their own player id (bound to the verified Dynamic account).
+        const token = String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+        const who = token && d.verifyUser ? await d.verifyUser(token).catch(() => null) : null;
+        if (!who) return send(401, { error: "Log in to register" });
         const b = await body(req);
+        const asked = String(b.playerId ?? "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+        const playerId = asked.length >= 2 ? asked : accountPlayerId(who.userId);
+        if (d.claimPlayerId && !d.claimPlayerId(playerId, who.userId)) return send(403, { error: "That player id belongs to another account" });
+        if (path === "/events/unregister") return send(200, { ok: d.events.unregister(String(b.eventId ?? ""), playerId) });
         const r = d.events.register({
           eventId: String(b.eventId ?? ""),
-          playerId: String(b.playerId ?? ""),
+          playerId,
           handle: String(b.handle ?? ""),
           name: String(b.name ?? ""),
         }) as { ok?: boolean };
         return send(r && r.ok ? 200 : 400, r);
-      }
-
-      if (path === "/events/unregister" && req.method === "POST") {
-        if (!d.events) return send(503, { error: "events unavailable" });
-        const b = await body(req);
-        const ok = d.events.unregister(String(b.eventId ?? ""), String(b.playerId ?? ""));
-        return send(200, { ok });
       }
 
       if (path === "/mtt" || path.startsWith("/mtt/")) {

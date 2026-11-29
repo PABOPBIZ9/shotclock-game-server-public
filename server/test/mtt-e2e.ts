@@ -11,12 +11,15 @@ delete process.env.DATABASE_URL;
 MTT_RULES.breakMs = 4_000; MTT_RULES.finalBreakMs = 5_000;
 const START = Date.now() + 6_000;
 const presence = new Map<string, number>();
+const owners = new Map<string, string>();
 let io!: Server;
 const mtt = new MttDirector(launchDayDefs(START), { now: () => Date.now(), emit: (r, e, d) => io.to(r).emit(e, d), online: (p) => (presence.get(p) ?? 0) > 0, log: (m) => console.log("  ·", m) });
 mtt.ready = true;
 const verifyUser = async (tok: string) => { if (!tok.startsWith("test:")) throw new Error("bad"); return { userId: tok.slice(5) }; };
 const http = createServer(makeHandler({
   cfg: { enabled: false, adminKey: "", rakeBps: 1111 } as never, stats: () => ({}), originOk: () => true, verifyUser,
+  claimPlayerId: (pid, uid) => { const o = owners.get(pid); if (o && o !== uid) return false; owners.set(pid, uid); return true; },
+  events: { list: () => [], get: () => null, register: (b) => ({ ok: true, ...b }), unregister: () => true },
   mtt: { list: (w) => mtt.list(w), get: (id, w) => (mtt.get(id) ? mtt.summary(id, w) : null), register: (e, w, en, n) => mtt.register(e, { ...w, name: n || "P" }, en), unregister: (e, u) => mtt.unregister(e, u), checkPaidIntent: (k, t, w) => mtt.checkPaidIntent(k, t, w), admin: () => mtt.adminView() },
 }));
 io = new Server(http);
@@ -36,6 +39,16 @@ async function main() {
   assert.equal(unauth.status, 401);
   const paidNoEntry = await fetch(base + "/mtt/register", { method: "POST", headers: { authorization: "Bearer test:zz" }, body: JSON.stringify({ eventId: "launch-mid" }) });
   assert.equal(paidNoEntry.status, 400);
+  // /events/register: sign-in required and bound to the account that owns the player id
+  const post = (path: string, b: unknown, tok?: string) => fetch(base + path, { method: "POST", headers: tok ? { authorization: `Bearer ${tok}` } : {}, body: JSON.stringify(b) });
+  assert.equal((await post("/events/register", { eventId: "pops-open", playerId: "victim1" })).status, 401);
+  assert.equal((await post("/events/register", { eventId: "pops-open", playerId: "victim1" }, "test:alice")).status, 200);
+  assert.equal((await post("/events/register", { eventId: "pops-open", playerId: "victim1" }, "test:mallory")).status, 403);
+  assert.equal((await post("/events/unregister", { eventId: "pops-open", playerId: "victim1" }, "test:mallory")).status, 403);
+  assert.equal((await post("/events/unregister", { eventId: "pops-open", playerId: "victim1" })).status, 401);
+  const own = await (await post("/events/register", { eventId: "pops-open" }, "test:bob")).json() as { playerId: string };
+  assert.match(own.playerId, /^u[0-9a-f]{20}$/);
+  console.log("events auth ok");
   const N = 12;
   const socks: Socket[] = [];
   let finished = 0, questions = 0, breaks = 0;

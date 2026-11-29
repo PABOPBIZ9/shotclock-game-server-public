@@ -31,7 +31,7 @@ export function dynamicWalletVerifier(environmentId: string): WalletVerifier {
   };
 }
 
-export type DynamicUser = { userId: string; wallet?: string };
+export type DynamicUser = { userId: string; wallet?: string; /** Every verified Solana wallet on the login (multi-wallet). */ wallets?: string[] };
 export type UserVerifier = (token: string) => Promise<DynamicUser>;
 
 /** Any Dynamic login (email, social or wallet): returns the Dynamic user id and Solana wallet if present. */
@@ -40,7 +40,7 @@ export function dynamicUserVerifier(environmentId: string): UserVerifier {
   return async (token: string) => {
     const payload = await verifyDynamicJwt(token, jwks, environmentId);
     const creds = (payload.verified_credentials ?? []) as { address?: string; chain?: string; format?: string }[];
-    const sol = creds.find((c) => c.format === "blockchain" && (c.chain ?? "").toLowerCase().startsWith("sol") && c.address);
-    return { userId: String(payload.sub), wallet: sol?.address };
+    const sols = creds.filter((c) => c.format === "blockchain" && (c.chain ?? "").toLowerCase().startsWith("sol") && c.address).map((c) => String(c.address));
+    return { userId: String(payload.sub), wallet: sols[0], wallets: sols };
   };
 }

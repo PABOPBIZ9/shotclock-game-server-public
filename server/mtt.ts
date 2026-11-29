@@ -301,7 +301,7 @@ export class MttDirector {
   }
 
   /** Free registration (signed-in users) or linking a confirmed paid entry to a profile. */
-  async register(eventId: string, who: { userId: string; wallet?: string; name: string }, entryId?: string) {
+  async register(eventId: string, who: { userId: string; wallet?: string; wallets?: string[]; name: string }, entryId?: string) {
     const t = this.events.get(eventId);
     if (!t) throw new Error("Unknown tournament");
     const name = String(who.name || "Player").replace(/[^\p{L}\p{N} _.-]/gu, "").slice(0, 20) || "Player";
@@ -309,7 +309,7 @@ export class MttDirector {
       if (!entryId) throw new Error("Pay the buy-in to register for this tournament");
       const e = this.ledger?.entries.get(entryId);
       if (!e || e.tableKey !== `mtt:${eventId}`) throw new Error("Entry not found for this tournament");
-      if (!who.wallet || e.wallet !== who.wallet) throw new Error("This entry was paid from a different wallet");
+      if (!(who.wallets ?? (who.wallet ? [who.wallet] : [])).includes(e.wallet)) throw new Error("This entry was paid from a wallet that isn't on this login");
       if (!["paid", "seated", "settled"].includes(e.status)) throw new Error("Payment not confirmed yet");
       if (!this.links.has(e.id)) {
         // Only while registration is open (the pid can't change once seated).
@@ -345,8 +345,9 @@ export class MttDirector {
   }
 
   /** pids a signed-in socket can act as. */
-  pidsFor(who: { userId?: string; wallet?: string }) {
-    return [who.userId ? pidFor(`u:${who.userId}`) : "", who.wallet ? pidFor(`w:${who.wallet}`) : ""].filter(Boolean);
+  pidsFor(who: { userId?: string; wallet?: string; wallets?: string[] }) {
+    const ws = [...new Set([...(who.wallets ?? []), ...(who.wallet ? [who.wallet] : [])])];
+    return [who.userId ? pidFor(`u:${who.userId}`) : "", ...ws.map((w) => pidFor(`w:${w}`))].filter(Boolean);
   }
 
   tick() {
@@ -544,7 +545,7 @@ export class MttDirector {
   private broadcast(t: Tournament) { this.hooks.emit(`mtt:${t.def.id}`, "mtt:state", this.summary(t.def.id)); }
 
   /** Public view (no wallets, no user ids). */
-  summary(eventId: string, who?: { userId?: string; wallet?: string }) {
+  summary(eventId: string, who?: { userId?: string; wallet?: string; wallets?: string[] }) {
     const t = this.events.get(eventId)!;
     const regs = t.parts.size ? [...t.parts.values()] : this.registrants(t);
     const n = regs.length;
@@ -578,7 +579,7 @@ export class MttDirector {
     };
   }
 
-  list(who?: { userId?: string; wallet?: string }) { return [...this.events.keys()].map((id) => this.summary(id, who)); }
+  list(who?: { userId?: string; wallet?: string; wallets?: string[] }) { return [...this.events.keys()].map((id) => this.summary(id, who)); }
 
   /** Admin: everything, including wallets and entry status. */
   adminView() {
@@ -610,7 +611,7 @@ export function bindMttSocket(socket: MttSocket, mtt: MttDirector, presence: Map
     }
     pids = [];
   };
-  const setWho = (who: { userId?: string; wallet?: string }) => {
+  const setWho = (who: { userId?: string; wallet?: string; wallets?: string[] }) => {
     drop();
     pids = mtt.pidsFor(who);
     for (const pid of pids) {

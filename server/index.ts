@@ -151,6 +151,12 @@ const http = createServer(
       if (Date.now() - probe.at > 60_000) probe = { at: Date.now(), v: await sc3Probe() };
       return { ledger: ledger ? ledger.durability : { store: "off" }, results: probe.v };
     },
+    claimPlayerId: (playerId, userId) => {
+      const o = owners.get(playerId);
+      if (o && o !== userId) return false;
+      owners.set(playerId, userId);
+      return true;
+    },
     mtt: {
       list: (who) => mtt.list(who),
       get: (id, who) => (mtt.get(id) ? mtt.summary(id, who) : null),
@@ -194,7 +200,7 @@ io.on("connection", (socket) => {
     let playerId = requested.length >= 2 ? requested : socket.id;
     let signedIn = false;
     const tok = p?.authToken || p?.walletToken;
-    let mttWho: { userId?: string; wallet?: string } = {};
+    let mttWho: { userId?: string; wallet?: string; wallets?: string[] } = {};
     const u = tok && verifyUser ? await verifyUser(tok).catch(() => null) : null;
     if (u) {
       // A verified user keeps their id unless another verified user already owns it; then they get an id derived from their own account.
@@ -203,7 +209,7 @@ io.on("connection", (socket) => {
       owners.set(playerId, u.userId);
       users.set(playerId, u.userId);
       signedIn = true;
-      mttWho = { userId: u.userId, wallet: u.wallet ?? wallet };
+      mttWho = { userId: u.userId, wallet: u.wallet ?? wallet, wallets: [...(u.wallets ?? []), ...(wallet ? [wallet] : [])] };
     } else {
       // Guests can never use an id owned by a signed-in player.
       if (owners.has(playerId)) playerId = socket.id;
