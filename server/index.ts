@@ -179,12 +179,13 @@ const io = new Server(http, {
   cors: { origin: (origin, cb) => cb(null, !origin || originOk(origin)) },
 });
 
+export const REQUIRE_LOGIN_MSG = "Log in or create an account to take a seat";
 const clean = (s: unknown, max: number) =>
   String(s ?? "").replace(/[^\p{L}\p{N} _.-]/gu, "").trim().slice(0, max);
 const cleanId = (s: unknown) => String(s ?? "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
 
 io.on("connection", (socket) => {
-  let seat: { id: string; name: string; avatar: string; wallet?: string } | null = null;
+  let seat: { id: string; name: string; avatar: string; wallet?: string; signedIn?: boolean } | null = null;
   /** Tournament presence/watch/answer; identities come only from the verified login. */
   const mttSock = bindMttSocket(socket, mtt, presence);
 
@@ -216,7 +217,7 @@ io.on("connection", (socket) => {
       users.delete(playerId);
     }
     mttSock.setWho(mttWho);
-    seat = { id: playerId, name, avatar, wallet };
+    seat = { id: playerId, name, avatar, wallet, signedIn };
     socket.join(playerId);
     const resumed = lobby.resume(playerId);
     ack?.({ ok: true, id: playerId, name, wallet: !!wallet, signedIn, resumed: !!resumed });
@@ -228,6 +229,8 @@ io.on("connection", (socket) => {
   socket.on("queue", (req: Record<string, unknown>, ack?: (r: unknown) => void) => {
     try {
       if (!seat) throw new Error("Say hello first");
+      // Tables are for members: every seat (free or paid) needs a verified Dynamic login.
+      if (!seat.signedIn) throw new Error(REQUIRE_LOGIN_MSG);
       if (games.isBanned(seat.wallet, users.get(seat.id))) throw new Error("This account can't join tables. Contact support.");
       // Soft launch: Bomb Pops only. Paid seats require verified ledger entry when enabled.
       const deckId = String(req?.deckId || "");

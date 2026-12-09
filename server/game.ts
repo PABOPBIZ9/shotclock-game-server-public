@@ -274,7 +274,8 @@ export class Lobby {
   }
 
   lobbyInfo() {
-    return [...this.queues.values()].map((q) => ({ ...q.req, key: q.key, count: q.seats.length }));
+    // seats: public display names/avatars only (no player ids or wallets) so the table page can show who is seated to viewers.
+    return [...this.queues.values()].map((q) => ({ ...q.req, key: q.key, count: q.seats.length, seats: q.seats.map((s) => ({ name: s.name, avatar: s.avatar })) }));
   }
 
   stats() {
