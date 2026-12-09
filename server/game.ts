@@ -25,7 +25,9 @@ export interface QueueRequest {
 
 export interface Hooks {
   emitMatch(playerIds: string[], snap: MatchSnapshot): void;
-  emitQueue(playerId: string, info: { key: string; count: number; need: number } | null): void;
+  emitQueue(playerId: string, info: QueueInfo | null): void;
+  /** A waiting room or a match is over: its chat history can be dropped (after a short delay so results stay readable). */
+  roomClosed?(room: string): void;
   now(): number;
   /** Called once when a match finishes (server-authoritative results). */
   onFinished?(m: Match, info: { tier: string; paid: boolean }): void;
@@ -37,8 +39,13 @@ export interface Hooks {
   onStarted?(m: Match, playerIds: string[]): void;
 }
 
+/** What a waiting player is told: who is seated at this table right now (public name + avatar only). */
+export interface QueueInfo { key: string; count: number; need: number; seats: { name: string; avatar: string }[]; sid: string }
+
 interface Queue {
   key: string;
+  /** Waiting-room session id: new every time the table empties or starts, so chat never carries over between games. */
+  sid: string;
   req: Required<QueueRequest>;
   seats: Seat[];
   startAt?: number;
@@ -53,11 +60,34 @@ export class Lobby {
   paidMatches = new Map<string, boolean>();
   matchTier = new Map<string, string>();
   private n = 0;
+  /** Which table (key + request) each running match was launched from, so the lobby can show games in play. */
+  private matchTable = new Map<string, { key: string; req: Required<QueueRequest> }>();
+  /** playerId -> open sockets. A connected waiting player is never dropped from a queue. */
+  private online = new Map<string, number>();
   /** playerId -> verified wallet (paid seats). */
   readonly wallets = new Map<string, string>();
   /** Last activity for queue seats (reconnect grace). */
   private lastSeen = new Map<string, number>();
   constructor(private hooks: Hooks, private ledger?: PaidLedger, private paidEnabled = false) {}
+
+  setOnline(playerId: string, on: boolean) {
+    const n = (this.online.get(playerId) ?? 0) + (on ? 1 : -1);
+    if (n > 0) this.online.set(playerId, n); else this.online.delete(playerId);
+    this.lastSeen.set(playerId, this.hooks.now());
+  }
+
+  /** Chat room for a waiting player (null when not queued) and for a player in a match. */
+  chatRoomFor(playerId: string): string | null {
+    const mid = this.playerMatch.get(playerId);
+    if (mid) return `t:${mid}`;
+    for (const q of this.queues.values()) if (q.seats.some((s) => s.id === playerId)) return `q:${q.key}#${q.sid}`;
+    return null;
+  }
+
+  private dropQueue(q: Queue) {
+    if (this.queues.get(q.key) === q) this.queues.delete(q.key);
+    this.hooks.roomClosed?.(`q:${q.key}#${q.sid}`);
+  }
 
   validate(req: QueueRequest): Required<QueueRequest> {
     if (!(req.format in FORMATS)) throw new Error("Unknown format");
@@ -103,7 +133,7 @@ export class Lobby {
     }
     this.leaveQueue(seat.id);
     if (!q) {
-      q = { key, req, seats: [] };
+      q = { key, sid: `${(++this.n).toString(36)}${randomInt(1e9).toString(36)}`, req, seats: [] };
       this.queues.set(key, q);
     }
     // Atomic capacity for fill-to-start SNG / HU (never over-seat).
@@ -117,7 +147,7 @@ export class Lobby {
   }
 
   /** Rebind after refresh: restore match or queue without double-seating. */
-  resume(playerId: string): { match?: MatchSnapshot; queue?: { key: string; count: number; need: number } } | null {
+  resume(playerId: string): { match?: MatchSnapshot; queue?: QueueInfo } | null {
     this.lastSeen.set(playerId, this.hooks.now());
     const mid = this.playerMatch.get(playerId);
     const m = mid ? this.matches.get(mid) : undefined;
@@ -128,9 +158,8 @@ export class Lobby {
     }
     for (const q of this.queues.values()) {
       if (q.seats.some((s) => s.id === playerId)) {
-        const need = q.req.format === "tournament" ? FORMATS.tournament.min : q.req.size;
         this.broadcastQueue(q);
-        return { queue: { key: q.key, count: q.seats.length, need } };
+        return { queue: this.queueInfo(q) };
       }
     }
     return null;
@@ -151,9 +180,14 @@ export class Lobby {
     this.broadcastQueue(q);
   }
 
-  private broadcastQueue(q: Queue) {
+  private queueInfo(q: Queue): QueueInfo {
     const need = q.req.format === "tournament" ? FORMATS.tournament.min : q.req.size;
-    for (const s of q.seats) this.hooks.emitQueue(s.id, { key: q.key, count: q.seats.length, need });
+    return { key: q.key, sid: q.sid, count: q.seats.length, need, seats: q.seats.map((s) => ({ name: s.name, avatar: s.avatar })) };
+  }
+
+  private broadcastQueue(q: Queue) {
+    const info = this.queueInfo(q);
+    for (const s of q.seats) this.hooks.emitQueue(s.id, info);
   }
 
   leaveQueue(playerId: string) {
@@ -163,7 +197,7 @@ export class Lobby {
         q.seats.splice(i, 1);
         this.hooks.emitQueue(playerId, null);
         if (q.req.format === "tournament" && q.seats.length < FORMATS.tournament.min) q.startAt = undefined;
-        if (q.seats.length === 0) this.queues.delete(q.key);
+        if (q.seats.length === 0) this.dropQueue(q);
         else this.broadcastQueue(q);
       }
     }
@@ -190,11 +224,12 @@ export class Lobby {
     m.start(this.hooks.now());
     this.hooks.onStarted?.(m, seats.map((s) => s.id));
     this.matches.set(id, m);
+    this.matchTable.set(id, { key: q.key, req: q.req });
     seats.forEach((s) => {
       this.playerMatch.set(s.id, id);
       this.hooks.emitQueue(s.id, null);
     });
-    if (q.seats.length === 0) this.queues.delete(q.key);
+    if (q.seats.length === 0) this.dropQueue(q);
     this.push(m);
   }
 
@@ -238,11 +273,13 @@ export class Lobby {
 
   tick() {
     const now = this.hooks.now();
-    // Drop orphan queue seats after 2 minutes without reconnect (no fake bots fill them).
-    const GRACE = 120_000;
+    // Drop orphan queue seats 45s after the player's last connection closed (no fake bots fill them).
+    const GRACE = 45_000;
     for (const q of [...this.queues.values()]) {
       const before = q.seats.length;
       q.seats = q.seats.filter((s) => {
+        // A player with a live connection keeps their seat for as long as they wait; only a vanished one is dropped.
+        if (this.online.has(s.id)) { this.lastSeen.set(s.id, now); return true; }
         const seen = this.lastSeen.get(s.id) ?? now;
         if (now - seen > GRACE && !this.playerMatch.has(s.id)) {
           this.hooks.emitQueue(s.id, null);
@@ -253,7 +290,7 @@ export class Lobby {
       });
       if (q.seats.length !== before) {
         if (q.req.format === "tournament" && q.seats.length < FORMATS.tournament.min) q.startAt = undefined;
-        if (q.seats.length === 0) this.queues.delete(q.key);
+        if (q.seats.length === 0) this.dropQueue(q);
         else this.broadcastQueue(q);
       }
     }
@@ -276,6 +313,8 @@ export class Lobby {
         this.paidMatches.delete(m.id);
         m.players.forEach((p) => this.playerMatch.get(p.id) === m.id && this.playerMatch.delete(p.id));
         this.matches.delete(m.id);
+        this.matchTable.delete(m.id);
+        this.hooks.roomClosed?.(`t:${m.id}`);
       }
     }
   }
@@ -285,8 +324,18 @@ export class Lobby {
   }
 
   lobbyInfo() {
-    // seats: public display names/avatars only (no player ids or wallets) so the table page can show who is seated to viewers.
-    return [...this.queues.values()].map((q) => ({ ...q.req, key: q.key, deckTitle: getDeck(q.req.deckId)?.title, count: q.seats.length, seats: q.seats.map((s) => ({ name: s.name, avatar: s.avatar })) }));
+    // One row per table that has someone waiting or a game running. seats: public display names/avatars only (no player ids or
+    // wallets). playing/matches: players and games in play on this table, so a full table never reads as an empty 0/2.
+    type Row = QueueRequest & { key: string; deckTitle?: string; count: number; seats: { name: string; avatar: string }[]; playing: number; matches: number };
+    const rows = new Map<string, Row>();
+    const row = (key: string, req: Required<QueueRequest>): Row => {
+      let r = rows.get(key);
+      if (!r) { r = { ...req, key, deckTitle: getDeck(req.deckId)?.title, count: 0, seats: [], playing: 0, matches: 0 }; rows.set(key, r); }
+      return r;
+    };
+    for (const q of this.queues.values()) { const r = row(q.key, q.req); r.count = q.seats.length; r.seats = q.seats.map((s) => ({ name: s.name, avatar: s.avatar })); }
+    for (const [id, t] of this.matchTable) { const m = this.matches.get(id); if (!m || m.phase === "finished") continue; const r = row(t.key, t.req); r.matches++; r.playing += m.players.length; }
+    return [...rows.values()];
   }
 
   stats() {

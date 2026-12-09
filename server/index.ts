@@ -88,6 +88,8 @@ const lobby: Lobby = new Lobby(
     avoid: (ids) => seen.avoidFor(ids),
     onStarted: (m, ids) => seen.record(ids, m.questions.slice(0, m.regulationTotal).map((q) => q.cardId)),
     emitQueue: (id, info) => io.to(id).emit("queue", info),
+    // A finished match or emptied waiting room: forget its chat soon (results stay readable for a few minutes). Chat never outlives its game.
+    roomClosed: (room) => { setTimeout(() => social.dropRoom(room), room.startsWith("q:") ? 30_000 : 300_000).unref?.(); },
     onFinished: (m, info) => {
       try { games.finish(m, { payouts: ledger ? [...ledger.payouts.values()].filter((p) => p.matchId === m.id).length : 0 }); } catch (e) { console.warn("gamebook finish", (e as Error).message); }
       // Server-authoritative results: placings come from the match engine, never from the browser.
@@ -200,6 +202,8 @@ const cleanId = (s: unknown) => String(s ?? "").replace(/[^a-zA-Z0-9_-]/g, "").s
 
 io.on("connection", (socket) => {
   let seat: { id: string; name: string; avatar: string; wallet?: string; signedIn?: boolean } | null = null;
+  /** The player id this socket keeps online (a waiting player with a live socket is never dropped from the queue). */
+  let onlineAs: string | null = null;
   /** Tournament presence/watch/answer; identities come only from the verified login. */
   const mttSock = bindMttSocket(socket, mtt, presence);
 
@@ -232,6 +236,7 @@ io.on("connection", (socket) => {
     }
     mttSock.setWho(mttWho);
     seat = { id: playerId, name, avatar, wallet, signedIn };
+    if (onlineAs !== playerId) { if (onlineAs) lobby.setOnline(onlineAs, false); lobby.setOnline(playerId, true); onlineAs = playerId; }
     socket.join(playerId);
     const resumed = lobby.resume(playerId);
     ack?.({ ok: true, id: playerId, name, wallet: !!wallet, signedIn, resumed: !!resumed });
@@ -269,16 +274,11 @@ io.on("connection", (socket) => {
     const ok = seat ? lobby.answer(seat.id, Number(choice)) : false;
     if (typeof ack === "function") ack({ ok });
   });
-  socket.on("disconnect", () => seat && lobby.disconnect(seat.id));
+  socket.on("disconnect", () => { if (onlineAs) lobby.setOnline(onlineAs, false); if (seat) lobby.disconnect(seat.id); });
 
   // Table chat: the room is always derived from where this player is seated or waiting, never from the client.
-  const chatRoom = () => {
-    if (!seat) return null;
-    const mid = lobby.playerMatch.get(seat.id);
-    if (mid) return `t:${mid}`;
-    for (const q of lobby.queues.values()) if (q.seats.some((s) => s.id === seat!.id)) return `q:${q.key}`;
-    return null;
-  };
+  // Rooms are per game: `t:<matchId>` while playing, `q:<tableKey>#<waiting-room id>` while waiting. A new game is a new room.
+  const chatRoom = () => (seat ? lobby.chatRoomFor(seat.id) : null);
   let joined: string | null = null;
   socket.on("chat:join", (_: unknown, ack?: (r: unknown) => void) => {
     const room = chatRoom();
