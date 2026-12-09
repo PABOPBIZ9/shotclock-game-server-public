@@ -24,9 +24,10 @@ t += 10 * 60_000; lob.tick();
 assert.equal(lob.lobbyInfo().find((r) => r.key === k1)!.count, 1, "connected player kept");
 // an offline one is dropped 45s after their last socket closed
 lob.setOnline("alice", false); t += 30_000; lob.tick();
-assert.equal(lob.lobbyInfo().find((r) => r.key === k1)!.count, 1, "refresh grace");
+assert.equal(lob.queues.get(k1)!.seats.length, 1, "seat held for a refresh");
+assert.equal(lob.lobbyInfo().find((r) => r.key === k1)!.count, 0, "a held seat is not shown as a player");
 t += 20_000; lob.tick();
-assert.equal(lob.lobbyInfo().find((r) => r.key === k1), undefined, "ghost seat dropped");
+assert.equal(lob.queues.get(k1), undefined, "ghost seat dropped");
 assert.ok(closed.includes(room1), "emptied waiting room is closed");
 console.log("2 eviction ok");
 
@@ -57,9 +58,18 @@ lob.setOnline("fay", true);
 lob.join(seat("fay"), REQ);
 assert.equal(lob.chatRoomFor("fay")!.startsWith("q:"), true, "fay waits, no game with a ghost");
 assert.equal(lob.lobbyInfo().find((r) => r.key === k1)!.matches, 1, "still just the first game");
+assert.equal(lob.lobbyInfo().find((r) => r.key === k1)!.count, 1, "only fay is shown");
 lob.setOnline("erin", true); // erin refreshed in time
 const back = lob.resume("erin");
 assert.ok(back?.match, "returning player is seated into the game");
 assert.equal(lob.chatRoomFor("fay"), lob.chatRoomFor("erin"));
 console.log("6 ghost seat + resume ok");
+
+// 7. a held seat gives way when the table is otherwise full
+const T = { ...(REQ as object), speed: "turbo" } as never;
+lob.setOnline("gus", true); lob.join(seat("gus"), T); lob.setOnline("gus", false); // gus closes the tab
+lob.setOnline("hal", true); lob.join(seat("hal"), T);                              // hal waits: 1 here + 1 held = full on paper
+lob.setOnline("ivy", true); lob.join(seat("ivy"), T);                              // ivy arrives: gus's held seat is released, game starts
+assert.equal(lob.chatRoomFor("hal"), lob.chatRoomFor("ivy")); assert.ok(lob.chatRoomFor("hal")!.startsWith("t:"));
+console.log("7 held seat gives way ok");
 console.log("flow ok");

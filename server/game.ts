@@ -144,6 +144,10 @@ export class Lobby {
     }
     // Atomic capacity for fill-to-start SNG / HU (never over-seat).
     if (req.format !== "tournament" && q.seats.length >= q.req.size) {
+      // Seats held for a refresh give way to a player who is here now.
+      for (const g of q.seats.filter((s) => !this.present(s.id))) { q.seats.splice(q.seats.indexOf(g), 1); this.hooks.emitQueue(g.id, null); if (q.seats.length < q.req.size) break; }
+    }
+    if (req.format !== "tournament" && q.seats.length >= q.req.size) {
       throw new Error("Table is full");
     }
     q.seats.push(seat);
@@ -190,7 +194,8 @@ export class Lobby {
 
   private queueInfo(q: Queue): QueueInfo {
     const need = q.req.format === "tournament" ? FORMATS.tournament.min : q.req.size;
-    return { key: q.key, sid: q.sid, count: q.seats.length, need, seats: q.seats.map((s) => ({ name: s.name, avatar: s.avatar })) };
+    const here = q.seats.filter((s) => this.present(s.id)); // a seat held for a refresh is not shown as a player
+    return { key: q.key, sid: q.sid, count: here.length, need, seats: here.map((s) => ({ name: s.name, avatar: s.avatar })) };
   }
 
   private broadcastQueue(q: Queue) {
@@ -345,7 +350,7 @@ export class Lobby {
       if (!r) { r = { ...req, key, deckTitle: getDeck(req.deckId)?.title, count: 0, seats: [], playing: 0, matches: 0 }; rows.set(key, r); }
       return r;
     };
-    for (const q of this.queues.values()) { const r = row(q.key, q.req); r.count = q.seats.length; r.seats = q.seats.map((s) => ({ name: s.name, avatar: s.avatar })); }
+    for (const q of this.queues.values()) { const r = row(q.key, q.req); const here = q.seats.filter((s) => this.present(s.id)); r.count = here.length; r.seats = here.map((s) => ({ name: s.name, avatar: s.avatar })); }
     for (const [id, t] of this.matchTable) { const m = this.matches.get(id); if (!m || m.phase === "finished") continue; const r = row(t.key, t.req); r.matches++; r.playing += m.players.length; }
     return [...rows.values()];
   }
