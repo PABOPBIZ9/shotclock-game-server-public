@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { ENTRY_TIERS, paidEntryEligibility, payoutTable, prizePool, splitPrizes, solToLamports, tierById } from "../../src/shared/config";
 import { SNG_SIZES } from "../../src/shared/match";
+import { isPlayableDeck } from "../../src/shared/decks";
 import type { ChainVerifier } from "./chain";
 import { isAddress, type PaidConfig } from "./config";
 
@@ -150,9 +151,10 @@ export class PaidLedger {
     // Without this a Mini payment could claim a seat at a Whale table.
     // Scheduled tournaments use "mtt:<eventId>" (the tournament's tier is checked by Mtt.checkPaidIntent before this).
     if (!/^mtt:[\w-]{1,64}$/.test(String(input.tableKey))) {
-      const tk = /^(headsup|sng):(regular|turbo):bomb-pops:(\d{1,3}):([a-z]+)$/.exec(String(input.tableKey));
-      if (!tk || tk[4] !== tier.id) throw new Error("Table does not match the buy-in level");
-      const size = Number(tk[3]);
+      const tk = /^(headsup|sng):(regular|turbo):([a-z0-9-]{2,40}):(\d{1,3}):([a-z]+)$/.exec(String(input.tableKey));
+      // The deck is part of the table key (bomb-pops, mixed, crypto-solana, ...) and must be one the lobby actually offers.
+      if (!tk || tk[5] !== tier.id || !isPlayableDeck(tk[3])) throw new Error("Table does not match the buy-in level");
+      const size = Number(tk[4]);
       if (tk[1] === "headsup" ? size !== 2 : !(SNG_SIZES as readonly number[]).includes(size)) throw new Error("Unsupported table size");
       if (Number(input.size) !== size) throw new Error("Table size mismatch");
     }

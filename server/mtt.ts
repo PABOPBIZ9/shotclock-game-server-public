@@ -9,10 +9,10 @@
  * (same intent/confirm/on-chain verification); prizes land in the admin payout
  * queue. Transport-agnostic and time-injected so it can be tested without sockets.
  */
-import { createHash } from "node:crypto";
-import { DECKS, getDeck } from "../src/shared/decks";
+import { createHash, randomInt } from "node:crypto";
+import { DECKS, defaultDeckId, getDeck, isPlayableDeck } from "../src/shared/decks";
 import { ENTRY_TIERS, prizePool, type TierId } from "../src/shared/config";
-import { Match, SPEEDS, type MatchSnapshot, type Speed } from "../src/shared/match";
+import { Match, QUESTIONS_PER_GAME, SPEEDS, type MatchSnapshot, type Speed } from "../src/shared/match";
 import type { PaidLedger } from "./paid/ledger";
 
 /** Launch Day start (one instant for every tier). Override with MTT_LAUNCH_START (ISO) to reschedule without a code change. */
@@ -26,7 +26,8 @@ export const MTT_RULES = {
   breakMs: 3 * 60_000,
   finalBreakMs: 5 * 60_000,
   speed: "regular" as Speed,
-  deckId: "bomb-pops",
+  /** Default deck for tournaments that do not name one: "mixed" when the question bank is loaded (see defaultDeckId()). */
+  deckId: "mixed",
   minPaid: 3,
   minFree: 2,
   maxField: 2000,
@@ -44,6 +45,8 @@ export interface MttDef {
   startAt: number;
   minPlayers: number;
   maxPlayers: number;
+  /** Deck for every round of this event. Defaults to Mixed. */
+  deckId?: string;
 }
 
 export function launchStart(env: Record<string, string | undefined> = process.env) {
@@ -209,6 +212,10 @@ export interface MttHooks {
   /** A round table finished (results/points recording). */
   onTable?(t: { eventId: string; tier: string; round: number; final: boolean; match: Match; users: Map<string, string> }): void;
   log?(msg: string): void;
+  /** Recently-seen scores for these players (higher = seen more recently), so a round draws fresh questions first. */
+  avoid?(playerIds: string[]): ReadonlyMap<string, number>;
+  /** A round's questions were chosen: remember them for these players. */
+  onRoundQuestions?(playerIds: string[], questionIds: string[]): void;
 }
 
 type Phase = "scheduled" | "round" | "break" | "finished" | "cancelled";
@@ -423,15 +430,18 @@ export class MttDirector {
     const alive = t.alive().sort(() => Math.random() - 0.5);
     const n = alive.length;
     const final = n <= MTT_RULES.finalTableMax;
-    const seed = Math.floor(Math.random() * 2 ** 31);
-    const deck = getDeck(MTT_RULES.deckId) ?? DECKS[0];
+    // Server-side unpredictable seed: all tables in the round get the same questions in the same order.
+    const seed = randomInt(2 ** 31);
+    const wanted = t.def.deckId ?? MTT_RULES.deckId;
+    const deck = getDeck(isPlayableDeck(wanted) ? wanted : defaultDeckId()) ?? DECKS[0];
+    const avoid = this.hooks.avoid?.(alive.map((p) => p.pid));
     const sizes = tableSizes(n);
     const round: Round = { n: t.rounds.length + 1, final, seed, tables: [], startedAt: now, field: n };
     let i = 0;
     sizes.forEach((size, ti) => {
       const m = new Match({
         id: `${t.def.id}-r${round.n}-t${ti + 1}-${t.seq++}`,
-        format: size === 2 ? "headsup" : "sng", speed: MTT_RULES.speed, deck, seed, rankBy: "skill", maxPlayers: size,
+        format: size === 2 ? "headsup" : "sng", speed: MTT_RULES.speed, deck, seed, rankBy: "skill", maxPlayers: size, avoid,
       });
       for (const p of alive.slice(i, i + size)) { m.addPlayer({ id: p.pid, name: p.name, avatar: "🚀" }); this.seated.set(p.pid, t.def.id); }
       i += size;
@@ -440,6 +450,8 @@ export class MttDirector {
       round.tables.push(m);
     });
     t.rounds.push(round);
+    const first = round.tables[0];
+    if (first) this.hooks.onRoundQuestions?.(alive.map((p) => p.pid), first.questions.slice(0, first.regulationTotal).map((q) => q.cardId));
     t.phase = "round";
     t.nextAt = undefined;
     for (const m of round.tables) this.pushTable(t, m);
@@ -587,6 +599,11 @@ export class MttDirector {
 
   private broadcast(t: Tournament) { this.hooks.emit(`mtt:${t.def.id}`, "mtt:state", this.summary(t.def.id)); }
 
+  private deckOf(t: Tournament) {
+    const wanted = t.def.deckId ?? MTT_RULES.deckId;
+    return getDeck(isPlayableDeck(wanted) ? wanted : defaultDeckId()) ?? DECKS[0];
+  }
+
   /** Public view (no wallets, no user ids). */
   summary(eventId: string, who?: { userId?: string; wallet?: string; wallets?: string[] }) {
     const t = this.events.get(eventId)!;
@@ -607,6 +624,7 @@ export class MttDirector {
     return {
       id: t.def.id, name: t.def.name, series: t.def.series, short: t.def.short, tier: t.def.tier, tierLabel: t.def.tierLabel,
       entrySol: t.def.entrySol, paid: t.def.paid, startAt: t.def.startAt, now: this.hooks.now(),
+      deckId: this.deckOf(t).id, deckTitle: this.deckOf(t).title,
       phase: t.phase, regOpen: this.regOpen(t), registered: n, minPlayers: t.def.minPlayers, maxPlayers: t.def.maxPlayers,
       alive: t.parts.size ? t.alive().length : n,
       round: r?.n ?? 0, final: !!r?.final, tables: r?.tables.length ?? 0, nextAt: t.nextAt,
@@ -623,7 +641,7 @@ export class MttDirector {
       regPoints: REG_POINTS[t.def.tier] ?? 250,
       players: (t.parts.size ? [...t.parts.values()] : regs).slice(0, 300).map((p) => p.name),
       roundPoints: ROUND_POINTS, finalTablePoints: FINAL_TABLE_POINTS,
-      rules: { secondsPerQ: SPEEDS[MTT_RULES.speed].seconds, questionsPerRound: 12, tableMax: MTT_RULES.tableMax, breakMin: MTT_RULES.breakMs / 60_000, finalBreakMin: MTT_RULES.finalBreakMs / 60_000, advance: "Top third (min 6) of each round", finalTable: MTT_RULES.finalTableMax },
+      rules: { secondsPerQ: SPEEDS[MTT_RULES.speed].seconds, questionsPerRound: QUESTIONS_PER_GAME, tableMax: MTT_RULES.tableMax, breakMin: MTT_RULES.breakMs / 60_000, finalBreakMin: MTT_RULES.finalBreakMs / 60_000, advance: "Top third (min 6) of each round", finalTable: MTT_RULES.finalTableMax },
       cancelReason: t.cancelReason, leaders, results,
       you: mine ? { registered: true, alive: mine.alive, outRound: mine.outRound, place: mine.place, prizeSol: mine.prizeSol, prizePts: mine.prizePts } : who ? { registered: false } : undefined,
     };

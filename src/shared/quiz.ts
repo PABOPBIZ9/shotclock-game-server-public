@@ -1,4 +1,4 @@
-import type { Card, Deck } from "./decks";
+import type { Card, Deck, PoolQuestion } from "./decks";
 
 export function rng(seed: number) {
   let a = seed >>> 0;
@@ -28,8 +28,33 @@ export interface Question {
   answerIndex: number;
 }
 
-/** Build multiple-choice questions; wrong answers come from other cards in the deck. */
-export function buildQuestions(deck: Deck, count: number, seed: number): Question[] {
+/** Pool decks: shuffle with the seed, then put questions the players have not seen recently first. `avoid` maps question id -> how recently/often the players saw it (higher = seen more). The result depends only on (deck, seed, avoid), so every player in a match gets the same questions in the same order. */
+function buildFromPool(deck: Deck, count: number, seed: number, avoid?: ReadonlyMap<string, number>): Question[] {
+  const rand = rng(seed);
+  const pool = deck.pool!;
+  const rank = (items: PoolQuestion[]) =>
+    shuffle(items, rand)
+      .map((q) => [avoid?.get(q.id) ?? 0, q] as const)
+      .sort((x, y) => x[0] - y[0]) // stable: ties keep the seeded shuffle order
+      .map((x) => x[1]);
+  let order: PoolQuestion[] = [];
+  if (deck.balanced) {
+    const cats = new Map<string, PoolQuestion[]>();
+    for (const q of pool) cats.set(q.cat ?? "", [...(cats.get(q.cat ?? "") ?? []), q]);
+    const lanes = shuffle([...cats.keys()].sort(), rand).map((c) => rank(cats.get(c)!));
+    for (let i = 0; order.length < pool.length; i++) for (const lane of lanes) if (i < lane.length) order.push(lane[i]);
+  } else order = rank(pool);
+  const picked: PoolQuestion[] = [];
+  while (picked.length < count) picked.push(...(picked.length ? shuffle(order, rand) : order));
+  return picked.slice(0, count).map((pq, i) => {
+    const choices = shuffle([pq.a, ...pq.w], rand);
+    return { id: `q${i + 1}`, cardId: pq.id, prompt: pq.q, choices, answerIndex: choices.indexOf(pq.a) };
+  });
+}
+
+/** Build multiple-choice questions; wrong answers come from other cards in the deck (or are hand-written for pool decks). */
+export function buildQuestions(deck: Deck, count: number, seed: number, opts?: { avoid?: ReadonlyMap<string, number> }): Question[] {
+  if (deck.pool?.length) return buildFromPool(deck, count, seed, opts?.avoid);
   const rand = rng(seed);
   const cards = deck.cards;
   if (cards.length < 4) throw new Error("Deck needs at least 4 cards");

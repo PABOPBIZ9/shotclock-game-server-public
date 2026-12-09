@@ -17,6 +17,9 @@ import { GameBook } from "./paid/games";
 import { allBombPopsSnapshots, eventSnapshot, registerEvent, unregisterEvent } from "./events";
 import { Social, presenceFor } from "./social";
 import { neon } from "@neondatabase/serverless";
+import { getDeck, playableDeckIds, isPlayableDeck, defaultDeckId } from "../src/shared/decks";
+import { bankStatus, loadQuestionBank, publicDecks } from "./qbank";
+import { SeenStore } from "./seen";
 
 const PORT = Number(process.env.PORT) || 4000;
 // Default: only the SHOTCLOCK sites (and Vercel previews / local dev). Set CORS_ORIGINS to override ("*" = any).
@@ -24,6 +27,11 @@ const DEFAULT_ORIGINS = "https://shotclock.fun,https://www.shotclock.fun,https:/
 const ORIGINS = (process.env.CORS_ORIGINS || DEFAULT_ORIGINS).split(",").map((s) => s.trim()).filter(Boolean);
 const originOk = makeOriginMatcher(ORIGINS);
 
+// Question bank (encrypted in this public repo; QBANK_KEY unlocks it). Must load before any table or tournament starts.
+loadQuestionBank();
+console.log(bankStatus().loaded ? `Question bank: ${bankStatus().total} questions in ${Object.keys(bankStatus().decks).length} decks (${bankStatus().source})` : `Question bank not loaded (${bankStatus().error}); Bomb Pops card deck only`);
+/** Recently seen questions per player (fresh questions first). */
+const seen = new SeenStore();
 const cfg = loadPaidConfig();
 const ledger = cfg.enabled ? new PaidLedger(cfg, new RpcChainVerifier(cfg.rpcUrls), Date.now, process.env.LEDGER_FILE) : undefined;
 const verifyWallet = cfg.enabled ? dynamicWalletVerifier(cfg.dynamicEnvironmentId) : undefined;
@@ -77,6 +85,8 @@ const lobby: Lobby = new Lobby(
       } catch (e) { console.warn("gamebook observe", (e as Error).message); }
     },
     seed: (matchId) => games.seedFor(matchId),
+    avoid: (ids) => seen.avoidFor(ids),
+    onStarted: (m, ids) => seen.record(ids, m.questions.slice(0, m.regulationTotal).map((q) => q.cardId)),
     emitQueue: (id, info) => io.to(id).emit("queue", info),
     onFinished: (m, info) => {
       try { games.finish(m, { payouts: ledger ? [...ledger.payouts.values()].filter((p) => p.matchId === m.id).length : 0 }); } catch (e) { console.warn("gamebook finish", (e as Error).message); }
@@ -130,6 +140,8 @@ const mtt = new MttDirector(
         .catch((e) => console.warn("mtt results write failed", (e as Error).message));
     },
     log: (m) => console.log(m),
+    avoid: (ids) => seen.avoidFor(ids),
+    onRoundQuestions: (ids, qids) => seen.record(ids, qids),
   },
   ledger,
   sc3Enabled() ? mttNeonStore : undefined,
@@ -144,12 +156,14 @@ const http = createServer(
     originOk,
     regionHeader: process.env.REGION_HEADER,
     lobbyInfo: () => lobby.lobbyInfo(),
+    decks: () => ({ default: defaultDeckId(), decks: publicDecks(playableDeckIds(), getDeck) }),
     verifyUser,
     adminWallets,
     games,
     health: async () => {
       if (Date.now() - probe.at > 60_000) probe = { at: Date.now(), v: await sc3Probe() };
-      return { ledger: ledger ? ledger.durability : { store: "off" }, results: probe.v };
+      const qb = bankStatus();
+      return { ledger: ledger ? ledger.durability : { store: "off" }, results: probe.v, questionBank: { loaded: qb.loaded, source: qb.source, decks: qb.decks, total: qb.total, defaultDeck: defaultDeckId(), error: qb.error }, seenQuestions: seen.durability };
     },
     claimPlayerId: (playerId, userId) => {
       const o = owners.get(playerId);
@@ -232,16 +246,16 @@ io.on("connection", (socket) => {
       // Tables are for members: every seat (free or paid) needs a verified Dynamic login.
       if (!seat.signedIn) throw new Error(REQUIRE_LOGIN_MSG);
       if (games.isBanned(seat.wallet, users.get(seat.id))) throw new Error("This account can't join tables. Contact support.");
-      // Soft launch: Bomb Pops only. Paid seats require verified ledger entry when enabled.
-      const deckId = String(req?.deckId || "");
+      // Paid seats require verified ledger entry when enabled. No deck named: Mixed.
+      const deckId = String(req?.deckId || "") || defaultDeckId();
       const tier = String(req?.tier || "free");
-      if (deckId && deckId !== "bomb-pops") throw new Error("Soft launch online play is Bomb Pops only");
+      if (!isPlayableDeck(deckId)) throw new Error("Unknown deck");
       if (tier !== "free" && !(cfg.enabled && ledger)) {
         throw new Error("Paid entry is not available yet. Free freeroll / practice only for now.");
       }
       const key = lobby.join(
         { ...seat, entryId: req?.entryId ? String(req.entryId) : undefined },
-        { ...req, deckId: deckId || "bomb-pops", tier } as never,
+        { ...req, deckId, tier } as never,
       );
       ack?.({ ok: true, key });
     } catch (e) {
@@ -304,6 +318,7 @@ async function boot() {
   }
   try { await games.hydrate(); } catch (e) { games.durability.lastError = (e as Error).message; console.warn("gamebook hydrate", (e as Error).message); }
   games.markAbortedExcept(new Set(lobby.matches.keys()));
+  await Promise.race([seen.hydrate(), new Promise((_, rej) => setTimeout(() => rej(new Error("seen hydrate timeout")), 15_000))]).catch((e) => console.warn("seen-questions hydrate failed", (e as Error).message));
   if (sc3Enabled()) await ensureSc3Schema().catch((e) => console.warn("results schema", (e as Error).message));
   await Promise.race([mtt.hydrate(), new Promise((_, rej) => setTimeout(() => rej(new Error("mtt hydrate timeout")), 20_000))])
     .catch((e) => { console.warn("Tournament registrations hydrate failed", (e as Error).message); mtt.ready = true; });

@@ -20,7 +20,21 @@ export interface Lesson {
   image?: LessonImage;
 }
 
+/** One hand-written multiple-choice question: the correct answer plus exactly three wrong ones. */
+export interface PoolQuestion {
+  id: string;
+  q: string;
+  a: string;
+  w: string[];
+  /** Source deck id (used by Mixed to draw evenly across topics). */
+  cat?: string;
+}
+
 export interface Deck {
+  /** Bank decks: a large pool of explicit multiple-choice questions (see quiz.ts buildQuestions). */
+  pool?: PoolQuestion[];
+  /** Mixed decks draw round-robin across the `cat` of each pool question. */
+  balanced?: boolean;
   id: string;
   title: string;
   emoji: string;
@@ -430,8 +444,21 @@ export const DECKS: Deck[] = [
 
 ];
 
+/** Decks installed at runtime (the private question bank, loaded by the game server). They win over built-in decks with the same id. */
+let runtimeDecks: Deck[] = [];
+let playableIds: string[] = ["bomb-pops"];
+export function registerDecks(decks: Deck[], playable: string[]) {
+  runtimeDecks = decks.slice();
+  playableIds = playable.slice();
+}
+/** Deck ids that tables and tournaments may use, in lobby order. */
+export const playableDeckIds = () => playableIds.slice();
+export const isPlayableDeck = (id: string) => playableIds.includes(id);
+/** Mixed when the question bank is loaded, otherwise the built-in Bomb Pops deck. */
+export const defaultDeckId = () => (playableIds.includes("mixed") ? "mixed" : "bomb-pops");
+
 export const getDeck = (id: string, extra: Deck[] = []): Deck | undefined =>
-  [...DECKS, ...extra].find((d) => d.id === id);
+  [...runtimeDecks, ...DECKS, ...extra].find((d) => d.id === id);
 
 /** Validate and normalize an imported deck JSON. Throws on invalid input. */
 export function parseDeck(raw: unknown): Deck {

@@ -1,5 +1,6 @@
 /** Matchmaking + match orchestration, transport-agnostic (tested without sockets). */
-import { DECKS, getDeck } from "../src/shared/decks";
+import { DECKS, defaultDeckId, getDeck, isPlayableDeck } from "../src/shared/decks";
+import { randomInt } from "node:crypto";
 import { ENTRY_TIERS } from "../src/shared/config";
 import { FORMATS, Match, SNG_SIZES, type Format, type MatchSnapshot, type Speed, SPEEDS } from "../src/shared/match";
 import type { PaidLedger } from "./paid/ledger";
@@ -30,6 +31,10 @@ export interface Hooks {
   onFinished?(m: Match, info: { tier: string; paid: boolean }): void;
   /** Question seed for a new match (provably-fair commit). Defaults to Math.random. */
   seed?(matchId: string): number;
+  /** Recently-seen scores for these players (higher = seen more recently), so the new match draws fresh questions first. */
+  avoid?(playerIds: string[]): ReadonlyMap<string, number>;
+  /** A match has started: remember which questions its players were just asked. */
+  onStarted?(m: Match, playerIds: string[]): void;
 }
 
 interface Queue {
@@ -57,7 +62,9 @@ export class Lobby {
   validate(req: QueueRequest): Required<QueueRequest> {
     if (!(req.format in FORMATS)) throw new Error("Unknown format");
     if (!(req.speed in SPEEDS)) throw new Error("Unknown speed");
-    if (!getDeck(req.deckId)) throw new Error("Unknown deck");
+    // No deck named: the default (Mixed). Only decks the lobby offers can be played.
+    if (!req.deckId) req = { ...req, deckId: defaultDeckId() };
+    if (!getDeck(req.deckId) || !isPlayableDeck(req.deckId)) throw new Error("Unknown deck");
     const def = FORMATS[req.format];
     const n = Number(req.size);
     let size: number;
@@ -164,12 +171,15 @@ export class Lobby {
 
   private launch(q: Queue) {
     const deck = getDeck(q.req.deckId) ?? DECKS[0];
-    const id = `m${++this.n}-${Math.floor(Math.random() * 1e6).toString(36)}`;
+    const id = `m${++this.n}-${randomInt(1e9).toString(36)}`;
     const paid = q.req.tier !== "free";
+    const cap = q.req.format === "tournament" ? FORMATS.tournament.max : q.req.size;
+    const avoid = this.hooks.avoid?.(q.seats.slice(0, cap).map((s) => s.id));
     // Paid tables: pure skill ranking (correct, then total time; ties share prizes).
+    // Unpredictable server-side seed; every player at the table gets the same questions in the same order.
     const m = new Match({
-      id, format: q.req.format, speed: q.req.speed, deck, seed: this.hooks.seed?.(id) ?? Math.floor(Math.random() * 2 ** 31),
-      rankBy: paid ? "skill" : "points", maxPlayers: q.req.format === "tournament" ? FORMATS.tournament.max : q.req.size,
+      id, format: q.req.format, speed: q.req.speed, deck, seed: this.hooks.seed?.(id) ?? randomInt(2 ** 31),
+      rankBy: paid ? "skill" : "points", maxPlayers: cap, avoid,
     });
     const seats = q.seats.splice(0, m.maxPlayers);
     if (paid) this.ledger!.markSeated(seats.map((s) => s.entryId!).filter(Boolean), id);
@@ -178,6 +188,7 @@ export class Lobby {
     // random seating
     seats.sort(() => Math.random() - 0.5).forEach((s) => m.addPlayer(s));
     m.start(this.hooks.now());
+    this.hooks.onStarted?.(m, seats.map((s) => s.id));
     this.matches.set(id, m);
     seats.forEach((s) => {
       this.playerMatch.set(s.id, id);
@@ -275,7 +286,7 @@ export class Lobby {
 
   lobbyInfo() {
     // seats: public display names/avatars only (no player ids or wallets) so the table page can show who is seated to viewers.
-    return [...this.queues.values()].map((q) => ({ ...q.req, key: q.key, count: q.seats.length, seats: q.seats.map((s) => ({ name: s.name, avatar: s.avatar })) }));
+    return [...this.queues.values()].map((q) => ({ ...q.req, key: q.key, deckTitle: getDeck(q.req.deckId)?.title, count: q.seats.length, seats: q.seats.map((s) => ({ name: s.name, avatar: s.avatar })) }));
   }
 
   stats() {

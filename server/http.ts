@@ -25,6 +25,8 @@ export interface HttpDeps {
   /** Region from a trusted edge/geo header, e.g. set by your proxy. */
   regionHeader?: string;
   lobbyInfo?: () => unknown[];
+  /** Public deck list for the lobby (names, emoji, sizes; never questions or answers). */
+  decks?: () => unknown;
   /** Extra /health fields (build, ledger durability, results DB). */
   health?: () => Promise<Record<string, unknown>>;
   /** Verifies any Dynamic login (admin gate). */
@@ -55,7 +57,7 @@ export interface HttpDeps {
 }
 
 const MAX_BODY = 16_384;
-export const BUILD = "sc-beta-10";
+export const BUILD = "sc-beta-11";
 
 /** CORS_ORIGINS entries are exact origins or patterns where `*` matches letters, digits and dashes, or "*" for any. */
 export function makeOriginMatcher(origins: string[]) {
@@ -145,6 +147,10 @@ export function makeHandler(d: HttpDeps) {
       if (path === "/presence" && req.method === "GET") {
         const ids = String(url.searchParams.get("u") ?? "").split(",").map((s) => s.trim().slice(0, 80)).filter(Boolean).slice(0, 200);
         return send(200, { presence: d.presence ? d.presence(ids) : {} });
+      }
+
+      if (path === "/decks" && req.method === "GET") {
+        return send(200, d.decks ? d.decks() : { default: "bomb-pops", decks: [] });
       }
 
       if (path === "/queues" && req.method === "GET") {

@@ -37,16 +37,20 @@ export const FORMATS: Record<Format, FormatDef> = {
   tournament: { label: "Tournament", min: 2, max: MTT_MAX },
 };
 
+/** Standard length of one game (heads-up, sit & go and each tournament round). */
+export const QUESTIONS_PER_GAME = 13;
+
 /**
  * Questions per stage for a given field size. After every non-final stage
  * the bottom half is eliminated (never below 2 players).
  */
 export function stagesFor(format: Format, players: number): number[] {
-  if (format === "headsup") return [10];
-  if (players <= 9) return [12];
-  if (players <= 45) return [5, 5, 6];
-  if (players <= 180) return [5, 5, 5, 6];
-  return [4, 4, 4, 4, 4, 6];
+  // Every game is QUESTIONS_PER_GAME questions long, however it is split into stages.
+  if (format === "headsup") return [QUESTIONS_PER_GAME];
+  if (players <= 9) return [QUESTIONS_PER_GAME];
+  if (players <= 45) return [4, 4, 5];
+  if (players <= 180) return [3, 3, 3, 4];
+  return [2, 2, 2, 2, 2, 3];
 }
 
 /**
@@ -91,6 +95,8 @@ export interface MatchSnapshot {
   format: Format;
   speed: Speed;
   deckId: string;
+  /** Display name of the deck, e.g. "Crypto & Solana". */
+  deckTitle: string;
   phase: Phase;
   qIndex: number;
   qTotal: number;
@@ -128,7 +134,7 @@ export class Match {
   suddenDeath = 0;
   private seed: number;
 
-  constructor(opts: { id: string; format: Format; speed: Speed; deck: Deck; seed: number; rankBy?: RankBy; maxPlayers?: number }) {
+  constructor(opts: { id: string; format: Format; speed: Speed; deck: Deck; seed: number; rankBy?: RankBy; maxPlayers?: number; avoid?: ReadonlyMap<string, number> }) {
     this.id = opts.id;
     this.format = opts.format;
     this.speed = opts.speed;
@@ -138,7 +144,7 @@ export class Match {
     this.maxPlayers = Math.min(opts.maxPlayers ?? FORMATS[opts.format].max, FORMATS[opts.format].max);
     // One shared question list: every player gets identical questions in identical order.
     // 30 = longest stage plan (26) + reserve for sudden-death tiebreaks.
-    this.questions = buildQuestions(opts.deck, 31, opts.seed);
+    this.questions = buildQuestions(opts.deck, 31, opts.seed, { avoid: opts.avoid });
   }
 
   readonly maxPlayers: number;
@@ -323,6 +329,7 @@ export class Match {
       format: this.format,
       speed: this.speed,
       deckId: this.deck.id,
+      deckTitle: this.deck.title,
       phase: this.phase,
       qIndex: this.qIndex,
       qTotal: this.regulationTotal + this.suddenDeath,

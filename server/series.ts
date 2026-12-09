@@ -24,7 +24,7 @@ export function seriesDefs(now: number, ahead = AHEAD, past = KEEP): MttDef[] {
   for (let t = Math.ceil((now - past) / ROCKET_EVERY) * ROCKET_EVERY; t <= now + ahead; t += ROCKET_EVERY) {
     if (clash(t)) continue;
     out.push({ id: `rocket-free-${stamp(t)}`, name: "Rocket Hour Freeroll · Unlimited", short: "Rocket Hour", series: "Rocket Hour", tier: "free", tierLabel: "Freeroll",
-      entrySol: 0, paid: false, startAt: t, minPlayers: MTT_RULES.minFree, maxPlayers: MTT_RULES.maxField });
+      entrySol: 0, paid: false, startAt: t, minPlayers: MTT_RULES.minFree, maxPlayers: MTT_RULES.maxField, deckId: rocketDeck(t) });
   }
   const day0 = Math.floor((now - past) / (24 * H)) * 24 * H;
   for (let d = day0; d <= now + ahead; d += 24 * H) {
@@ -37,6 +37,10 @@ export function seriesDefs(now: number, ahead = AHEAD, past = KEEP): MttDef[] {
   }
   return out;
 }
+
+/** Rocket Hour rotates through every deck (deterministic by start time, so a restart never changes an event's deck). */
+const ROCKET_DECKS = ["mixed", "bomb-pops", "crypto-solana", "sports-trivia", "pop-culture-music", "general-knowledge", "geography-flags", "science-nature"];
+export const rocketDeck = (t: number) => ROCKET_DECKS[Math.floor(t / ROCKET_EVERY) % ROCKET_DECKS.length];
 
 const isSeries = (id: string) => id.startsWith("rocket-") || id.startsWith("nightly-");
 
