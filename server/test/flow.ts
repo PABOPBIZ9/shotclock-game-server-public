@@ -35,6 +35,7 @@ lob.join(seat("carol"), REQ); const room2 = lob.chatRoomFor("carol")!;
 assert.notEqual(room1, room2); assert.match(room2, /^q:headsup:/);
 // 4. second player seats: both are in one queue, the game starts, row shows it in play (not an empty 0/2)
 lob.setOnline("carol", true);
+lob.setOnline("dave", true);
 lob.join(seat("dave"), REQ);
 const mroom = lob.chatRoomFor("carol")!;
 assert.match(mroom, /^t:/); assert.equal(mroom, lob.chatRoomFor("dave"));
@@ -43,9 +44,22 @@ row = lob.lobbyInfo().find((r) => r.key === k1)!;
 assert.equal(row.count, 0); assert.equal(row.playing, 2); assert.equal(row.matches, 1);
 console.log("3/4 chat rooms + in-play row ok", mroom);
 // 5. next game on the same table: fresh room again
+lob.setOnline("erin", true);
 lob.join(seat("erin"), REQ);
 assert.notEqual(lob.chatRoomFor("erin"), room2); assert.notEqual(lob.chatRoomFor("erin"), mroom);
 const row2 = lob.lobbyInfo().find((r) => r.key === k1)!;
 assert.equal(row2.count, 1); assert.equal(row2.playing, 2);
 console.log("5 next game fresh room ok");
+
+// 6. a seat held for a refresh (socket gone) never starts a game by itself; it completes the table when the player returns
+lob.setOnline("erin", false); // erin closes the tab: her seat is held, not a live opponent
+lob.setOnline("fay", true);
+lob.join(seat("fay"), REQ);
+assert.equal(lob.chatRoomFor("fay")!.startsWith("q:"), true, "fay waits, no game with a ghost");
+assert.equal(lob.lobbyInfo().find((r) => r.key === k1)!.matches, 1, "still just the first game");
+lob.setOnline("erin", true); // erin refreshed in time
+const back = lob.resume("erin");
+assert.ok(back?.match, "returning player is seated into the game");
+assert.equal(lob.chatRoomFor("fay"), lob.chatRoomFor("erin"));
+console.log("6 ghost seat + resume ok");
 console.log("flow ok");

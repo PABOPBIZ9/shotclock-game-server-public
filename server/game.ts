@@ -64,13 +64,19 @@ export class Lobby {
   private matchTable = new Map<string, { key: string; req: Required<QueueRequest> }>();
   /** playerId -> open sockets. A connected waiting player is never dropped from a queue. */
   private online = new Map<string, number>();
+  /** Set once the transport reports connections (setOnline). Without it (unit tests) every queued player counts as present. */
+  private tracking = false;
   /** playerId -> verified wallet (paid seats). */
   readonly wallets = new Map<string, string>();
   /** Last activity for queue seats (reconnect grace). */
   private lastSeen = new Map<string, number>();
   constructor(private hooks: Hooks, private ledger?: PaidLedger, private paidEnabled = false) {}
 
+  /** Present = has an open connection. A seat held for a refresh grace never starts a game on its own: the other players would wait on a ghost. */
+  private present(playerId: string) { return !this.tracking || this.online.has(playerId); }
+
   setOnline(playerId: string, on: boolean) {
+    this.tracking = true;
     const n = (this.online.get(playerId) ?? 0) + (on ? 1 : -1);
     if (n > 0) this.online.set(playerId, n); else this.online.delete(playerId);
     this.lastSeen.set(playerId, this.hooks.now());
@@ -158,7 +164,9 @@ export class Lobby {
     }
     for (const q of this.queues.values()) {
       if (q.seats.some((s) => s.id === playerId)) {
-        this.broadcastQueue(q);
+        this.afterJoin(q); // a returning player may be the one that completes the table
+        const mid2 = this.playerMatch.get(playerId), m2 = mid2 ? this.matches.get(mid2) : undefined;
+        if (m2) return { match: m2.snapshot() };
         return { queue: this.queueInfo(q) };
       }
     }
@@ -174,7 +182,7 @@ export class Lobby {
     if (q.req.format === "tournament") {
       if (q.seats.length >= def.min && !q.startAt) q.startAt = this.hooks.now() + TOURNEY_GRACE_MS;
       if (q.seats.length >= def.max) this.launch(q);
-    } else if (q.seats.length >= q.req.size) {
+    } else if (q.seats.filter((s) => this.present(s.id)).length >= q.req.size) {
       this.launch(q);
     }
     this.broadcastQueue(q);
@@ -208,14 +216,18 @@ export class Lobby {
     const id = `m${++this.n}-${randomInt(1e9).toString(36)}`;
     const paid = q.req.tier !== "free";
     const cap = q.req.format === "tournament" ? FORMATS.tournament.max : q.req.size;
-    const avoid = this.hooks.avoid?.(q.seats.slice(0, cap).map((s) => s.id));
+    // Only players who are actually connected are seated; a seat held for a refresh stays in the queue.
+    const pool = q.seats.filter((s) => this.present(s.id));
+    if (pool.length < (q.req.format === "tournament" ? FORMATS.tournament.min : q.req.size)) return;
+    const avoid = this.hooks.avoid?.(pool.slice(0, cap).map((s) => s.id));
     // Paid tables: pure skill ranking (correct, then total time; ties share prizes).
     // Unpredictable server-side seed; every player at the table gets the same questions in the same order.
     const m = new Match({
       id, format: q.req.format, speed: q.req.speed, deck, seed: this.hooks.seed?.(id) ?? randomInt(2 ** 31),
       rankBy: paid ? "skill" : "points", maxPlayers: cap, avoid,
     });
-    const seats = q.seats.splice(0, m.maxPlayers);
+    const seats = pool.slice(0, m.maxPlayers);
+    q.seats = q.seats.filter((s) => !seats.includes(s));
     if (paid) this.ledger!.markSeated(seats.map((s) => s.entryId!).filter(Boolean), id);
     this.paidMatches.set(id, paid);
     this.matchTier.set(id, q.req.tier);
