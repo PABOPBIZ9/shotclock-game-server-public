@@ -79,7 +79,7 @@ export class GameBook {
         size: s.maxPlayers, tier: ctx.tier, paid: ctx.paid, createdAt: now, status: "ongoing",
         players: s.players.map((p) => ({ id: p.id, name: p.name, wallet: ctx.walletOf?.(p.id), userId: ctx.userOf?.(p.id), entryId: ctx.entryOf?.(p.id) })),
         questions: [], answers: [], events: [{ at: now, kind: "started", note: `${s.players.length} players` }],
-        fair: f ? { commit: f.commit, seed: f.seed, algo: "sha256(serverSeed+':questions')[0:8]>>>1 -> buildQuestions(deck,31,seed)" } : undefined,
+        fair: f ? { commit: f.commit, seed: f.seed, algo: "seed = sha256(serverSeed+':questions')[0:8]>>>1. The draw = buildQuestions(deck, 31, seed, avoid): the seed shuffles the deck pool and the answer order, then questions the seated players have seen least recently are moved first (avoid = the recently-seen lists of the seated players). So the server seed alone does not reproduce the questions; use the seed together with the avoid list. The questions actually asked are recorded in this game's questions list." } : undefined,
       };
       if (f) (g as Game & { _seed?: string })._seed = f.serverSeed;
       this.games.set(g.id, g);
